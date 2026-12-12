@@ -1,297 +1,149 @@
-from cdflib import cdfwrite
-from cdflib import cdfread
+"""Read, update, and safely rewrite CDF data and metadata."""
+
+from copy import deepcopy
+from dataclasses import asdict
 from pathlib import Path
-import numpy as np
-import tomli
-import shutil
+from tempfile import TemporaryDirectory
 import concurrent.futures
-"""
-This script contains functions to: 
-* Create a mastercdf from a template with new name/logical source, and update associated CDF attributes/variable names which match that logical source
-* Update CDF metadata using an input argument
-"""
 
-def set_cdf_variable(cdf_variable:dict) -> dict:
+from cdflib import cdfread, cdfwrite
+import numpy as np
+
+# CDF aliases share a NumPy dtype but retain their distinct CDF type codes.
+CDF_NUMPY_TYPES = {
+    1: np.int8, 41: np.int8, 2: np.int16, 4: np.int32,
+    8: np.int64, 33: np.int64, 11: np.uint8, 12: np.uint16,
+    14: np.uint32, 21: np.float32, 44: np.float32,
+    22: np.float64, 45: np.float64, 31: np.float64,
+    32: np.complex128, 51: np.str_, 52: np.str_,
+}
+
+
+def set_cdf_variable(cdf_variable: dict) -> dict:
+    """Cast variable data to its declared CDF type without changing metadata.
+
+    Pad values and attributes have their own stored types and must remain intact.
+    In particular, an empty template variable must not acquire a fill record.
     """
-    Converts data_val data type/dtype based on cdf_datatype. If data_val is None, applies a default null value to the variable data.
+    info = cdf_variable["VarInfo"]
+    try:
+        dtype = CDF_NUMPY_TYPES[info["Data_Type"]]
+    except KeyError as error:
+        raise ValueError(
+            f"Unrecognized CDF datatype for variable {info['Variable']!r}"
+        ) from error
+    if cdf_variable["VarData"] is not None:
+        cdf_variable["VarData"] = np.asarray(cdf_variable["VarData"], dtype=dtype)
+    return cdf_variable
 
-    Inspired by _convert_nptype from cdflib.cdfwrite
 
-    returns modified dict with corrected variable data dtype, pad value, and fillval
+def dict_equals(dict1: dict, dict2: dict, name1: str, name2: str,
+                verbose: bool = False) -> bool:
+    """Compare nested CDF dictionaries without modifying either input.
+
+    Array shapes and dtypes must match. Lists are ordered, dictionaries are not,
+    and corresponding NaNs compare equal. Diagnostics identify the differing key.
     """
-    cdf_default_pad_values = {
-        "CDF_UINT1":254, # 11
-        "CDF_INT2":-32767, # 2
-        "CDF_UINT2":65534, # 12
-        "CDF_INT4":-2147483647, # 4
-        "CDF_UINT4":4294967294, # 14
-        "CDF_EPOCH":0.0, # 31
-        "CDF_EPOCH16":[0.0, 0.0], #32
-    }
-    cdf_default_pad_values.update(dict.fromkeys(["CDF_BYTE", "CDF_INT1"], -127)) # 1, 41
-    cdf_default_pad_values.update(dict.fromkeys(["CDF_INT8", "CDF_TIME_TT2000"], -9223372036854775807)) # 8, 33
-    cdf_default_pad_values.update(dict.fromkeys(["CDF_REAL4","CDF_FLOAT","CDF_REAL8","CDF_DOUBLE"], -1.0e30)) # 21, 44, 22, 45
-    cdf_default_pad_values.update(dict.fromkeys(["CDF_CHAR", "CDF_UCHAR"]," ")) # 51, 52
-    
-    # after matching the variable datatype, set appropriate variable datatype, pad value, and fillval
-    if cdf_variable["VarInfo"]["Data_Type"] in [51,52]:
-        cdf_variable["VarInfo"]["Pad"]=str(cdf_default_pad_values[cdf_variable["VarInfo"]["Data_Type_Description"]])
-    elif cdf_variable["VarInfo"]["Data_Type"] in [21,44,22,45,31,32]:
-        cdf_variable["VarInfo"]["Pad"]=float(cdf_default_pad_values[cdf_variable["VarInfo"]["Data_Type_Description"]])
-    else: 
-        cdf_variable["VarInfo"]["Pad"]=int(cdf_default_pad_values[cdf_variable["VarInfo"]["Data_Type_Description"]])
+    def compare(value1, value2, location):
+        equal = False
+        if isinstance(value1, dict) and isinstance(value2, dict):
+            if value1.keys() == value2.keys():
+                return all(compare(value1[key], value2[key], f"{location}[{key!r}]")
+                           for key in value1)
+        elif isinstance(value1, np.ndarray) and isinstance(value2, np.ndarray):
+            if value1.shape == value2.shape and value1.dtype == value2.dtype:
+                if value1.dtype.kind == "O":
+                    return all(compare(a, b, location)
+                               for a, b in zip(value1.flat, value2.flat))
+                equal = np.array_equal(
+                    value1, value2, equal_nan=value1.dtype.kind in "fc"
+                )
+        elif isinstance(value1, (list, tuple)) and type(value1) is type(value2):
+            if len(value1) == len(value2):
+                return all(compare(a, b, f"{location}[{index}]")
+                           for index, (a, b) in enumerate(zip(value1, value2)))
+        elif np.isscalar(value1) and np.isscalar(value2):
+            if isinstance(value1, np.generic) and isinstance(value2, np.generic):
+                if value1.dtype != value2.dtype:
+                    if verbose:
+                        print(f"Datatype mismatch at {location}: "
+                              f"{value1.dtype} != {value2.dtype}")
+                    return False
+            equal = np.array_equal(value1, value2)
+            if not equal and all(isinstance(value, (float, complex, np.inexact))
+                                 for value in (value1, value2)):
+                equal = np.array_equal(value1, value2, equal_nan=True)
+        elif type(value1) is type(value2):
+            equal = value1 == value2
+        if not equal and verbose:
+            print(f"Mismatch at {location} between {name1} and {name2}")
+        return bool(equal)
 
-    if "FILLVAL" in cdf_variable["VarAttrs"].keys():
-        if cdf_variable["VarAttrs"]["FILLVAL"] is None:
-            if cdf_variable["VarInfo"]["Data_Type"] in [21,44,22,45,31,32]:
-                cdf_variable["VarAttrs"]["FILLVAL"] = np.array([np.nan])
-            else:
-                cdf_variable["VarAttrs"]["FILLVAL"] = np.array([cdf_variable["VarInfo"]["Pad"]])
-        else:
-            if isinstance(cdf_variable["VarAttrs"]["FILLVAL"],list):
-                cdf_variable["VarAttrs"]["FILLVAL"] = np.array(cdf_variable["VarAttrs"]["FILLVAL"])
-            elif not isinstance(cdf_variable["VarAttrs"]["FILLVAL"],np.ndarray):
-                cdf_variable["VarAttrs"]["FILLVAL"] = np.array([cdf_variable["VarAttrs"]["FILLVAL"]])
+    return compare(dict1, dict2, name1)
 
-    if cdf_variable["VarInfo"]["Last_Rec"] >= 0:
-        if cdf_variable["VarData"] is None:
-            if "FILLVAL" in cdf_variable["VarAttrs"].keys():
-                cdf_variable["VarData"] = cdf_variable["VarAttrs"]["FILLVAL"]
-            else:
-                if cdf_variable["VarInfo"]["Data_Type"] in [21,44,22,45,31,32]:
-                    cdf_variable["VarData"] = np.array([np.nan])
-                else:
-                    cdf_variable["VarData"] = np.array([cdf_variable["VarInfo"]["Pad"]])
-        else:
-            if isinstance(cdf_variable["VarData"],list):
-                cdf_variable["VarData"] = np.array(cdf_variable["VarData"])
-            elif not isinstance(cdf_variable["VarData"],np.ndarray):
-                cdf_variable["VarData"] = np.array([cdf_variable["VarData"]])
 
-    match cdf_variable["VarInfo"]["Data_Type"]:
-        case 1 | 41:
-            dtype_toset = np.int8            
-        case 2:
-            dtype_toset = np.int16 
-        case 4: 
-            #dtype_toset = np.int32 
-            dtype_toset = np.int64 
-        case 8 | 33:
-            dtype_toset = np.int64 
-        case 11:
-            dtype_toset = np.uint8 
-        case 12:
-            dtype_toset = np.uint16
-        case 14:
-            dtype_toset = np.uint32
-        case 21 | 44:
-            #dtype_toset = np.float32
-            dtype_toset = np.float64
-        case 22 | 45 | 31:
-            dtype_toset = np.float64
-        case 32:
-            dtype_toset = np.complex128
-        case 51 | 52:
-            dtype_toset = np.str_
-        case _:
-            raise ValueError(f"ERROR! Variable Datatype not recognized. Please check variable: {cdf_variable["VarInfo"]["Variable"]}")
-    for attrname in ["FILLVAL","VALIDMIN","VALIDMAX"]:
-        if attrname in cdf_variable["VarAttrs"].keys():
-            cdf_variable["VarAttrs"][attrname] = dtype_toset(cdf_variable["VarAttrs"][attrname])        
-    if cdf_variable["VarInfo"]["Last_Rec"] >= 0:
-        if dtype_toset == np.str_:
-            # Instead, encode as utf-8:
-            str_array=cdf_variable["VarData"]
-            np.strings.encode(cdf_variable["VarData"], encoding='utf-8')
-            cdf_variable["VarData"]=str_array
-        else:
-            cdf_variable["VarData"] = dtype_toset(cdf_variable["VarData"])
-    return cdf_variable    
-
-def dict_equals(
-        dict1:dict,
-        dict2:dict,
-        name1:str,
-        name2:str,
-        verbose:bool=False):
-    """
-    Recursively identifies differences between two dicts
-
-    Parameters
-    ----------
-    verbose : bool
-
-    """
-    abort_comp = False
-    if len(set(dict1.keys())-set(dict2.keys())) > 0:
-        if verbose:
-            print(f"The following keys from {name1} are absent from {name2}:")
-            for key in set(dict1.keys())-set(dict2.keys()):
-                print(key)
-        abort_comp = True
-    if len(set(dict2.keys())-set(dict1.keys())) > 0:
-        if verbose:
-            print(f"The following keys from {name2} are absent from {name1}:")
-            for key in set(dict2.keys())-set(dict1.keys()):
-                print(key)
-        abort_comp = True
-    if abort_comp:
-        return False
-    else:
-        dict_keys = dict1.keys()
-        for dict_key in dict_keys:
-            val_1 = dict1[dict_key]
-            val_2 = dict2[dict_key]
-            if type(val_1) != type(val_2):
-                #if not (dict_key in key_ignore_none and (dict1[dict_key] is None or dict2[dict_key] is None)):        
-                print(f"Type mismatch between {name1}[\"{dict_key}\"] and {name2}[\"{dict_key}\"].")
-                if verbose:
-                    print(f">> Type of {name1}[\"{dict_key}\"]: {type(dict1[dict_key])}")
-                    print(f">> Type of {name2}[\"{dict_key}\"]: {type(dict2[dict_key])}")
-                return
-            # Value types should be the same
-            match val_1:
-                case dict():
-                    if not dict_equals(
-                        val_1,
-                        val_2,
-                        f"{name1}[\"{dict_key}\"]",
-                        f"{name2}[\"{dict_key}\"]",
-                        verbose):
-                        abort_comp = True
-                case list():
-                    if not (len(val_1) == len(val_2) == 0):
-                        if val_1 != val_2:
-                            #if not (dict_key in key_ignore_none and (dict1[dict_key] is None or dict2[dict_key] is None)):        
-                            if len(val_1) != len(val_2):
-                                print(f"List mismatch between {name1}[\"{dict_key}\"] and {name2}[\"{dict_key}\"]")
-                                print(f">> List values have differing length: {name1}[\"{dict_key}\"] and {name2}[\"{dict_key}\"]")
-                                abort_comp = True
-                            else:   
-                                if all([isinstance(x,dict) for x in val_1]) and all([isinstance(x,dict) for x in val_2]):
-                                    # types of val_1 and val_2 are list[dict], (likely attributes list) so they cannot simply be sorted
-                                    # convert to list of tuples and use set comparison instead:
-                                    val_1_list_tuple=[]
-                                    for element in val_1:
-                                        for key in element.keys():
-                                            val_1_list_tuple.append((key,element[key]))
-                                    val_2_list_tuple=[]
-                                    for element in val_2:
-                                        for key in element.keys():
-                                            val_2_list_tuple.append((key,element[key]))
-                                    if set(val_1_list_tuple) != set(val_2_list_tuple):
-                                        print(f"List mismatch; differing elements found between {name1}[\"{dict_key}\"] and {name2}[\"{dict_key}\"]")
-                                        abort_comp = True
-                                else:
-                                    # lengths should be the same; check for set equivalency:
-                                    val_set_1 = val_1.sort()
-                                    val_set_2 = val_2.sort()
-                                    if val_set_1 != val_set_2:
-                                        # the sets are not just reordered; they have different elements
-                                        print(f"List mismatch between {name1}[\"{dict_key}\"] and {name2}[\"{dict_key}\"]")
-                                        n_diff = 0
-                                        for i in range(len(dict1[dict_key])):
-                                            if val_1[i] != val_2[i]:
-                                                n_diff+=1
-                                        print(f">> Found {n_diff} differences out of {len(val_1)} elements.") 
-                                        abort_comp = True                                        
-                case np.ndarray():
-                    if val_1.dtype.name != val_2.dtype.name:
-                        print(f"NDArray dtype mismatch between {name1}[\"{dict_key}\"] and {name2}[\"{dict_key}\"]")
-                        if verbose:
-                            print(f">> dtype of {name1}[\"{dict_key}\"]: {val_1.dtype.name}")
-                            print(f">> dtype of {name2}[\"{dict_key}\"]: {val_2.dtype.name}")
-                        abort_comp = True
-                    elif val_1.dtype.name[0:3] != 'str':
-                        if not np.array_equal(val_1,val_2,equal_nan=True):
-                            if verbose:
-                                print(f">> Value of {name1}[\"{dict_key}\"]: {dict1[dict_key]}")
-                                print(f">> Value of {name2}[\"{dict_key}\"]: {dict2[dict_key]}")
-                            abort_comp = True
-                    else: 
-                        if not np.array_equal(val_1,val_2):
-                            print(f"NDArray string mismatch between {name1}[\"{dict_key}\"] and {name2}[\"{dict_key}\"]")
-                            if verbose:
-                                print(f">> Value of {name1}[\"{dict_key}\"]: {dict1[dict_key]}")
-                                print(f">> Value of {name2}[\"{dict_key}\"]: {dict2[dict_key]}")
-                            abort_comp = True
-                case _:
-                    if val_1 != val_2:
-                        #if not (dict_key in key_ignore_none and (dict1[dict_key] is None or dict2[dict_key] is None)):                        
-                        print(f"Value mismatch between {name1}[\"{dict_key}\"] and {name2}[\"{dict_key}\"]")
-                        if verbose:
-                            print(f">> Value of {name1}[\"{dict_key}\"]: {dict1[dict_key]}")
-                            print(f">> Value of {name2}[\"{dict_key}\"]: {dict2[dict_key]}")
-                        abort_comp = True                    
-    if abort_comp:
-        return False
-    return True
-
-def dict_number_pair(dict_to_convert:dict) -> dict:
-    """
-    For each key in dict_to_listify, convert value to list containing value instead
-    """
-    for key in dict_to_convert.keys():
-        if type(dict_to_convert[key]) is not dict:
-            key_val_dict = {0:""}
-            if isinstance(dict_to_convert[key],list):
-                for i in range(len(dict_to_convert[key])):
-                    key_val_dict[i]=dict_to_convert[key][i]
-            else:
-                key_val_dict[0] = dict_to_convert[key]
-            dict_to_convert[key] = key_val_dict
+def dict_number_pair(dict_to_convert: dict) -> dict:
+    """Convert global attribute values to entry-number dictionaries in place."""
+    for key, value in dict_to_convert.items():
+        if not isinstance(value, dict):
+            dict_to_convert[key] = dict(enumerate(value)) if isinstance(value, list) else {0: value}
     return dict_to_convert
 
-def cdf_get_struct(cdf_path:Path,cdf_path_override:Path | None = None,skip_var_cast:bool = False) -> dict:
+def cdf_get_struct(cdf_path: str | Path,
+                   cdf_path_override: str | Path | None = None,
+                   skip_var_cast: bool = False) -> dict:
+    """Read every CDF variable, including unused and empty support variables.
+
+    Attribute values remain available in GlobalAttrs and VarAttrs. Their original
+    CDF type tokens are stored separately in GlobalAttrTypes and VarAttrTypes so
+    cdflib does not infer wider or different types when rewriting them.
     """
-    Reads CDF file and writes contents into a CDF dictionary. Mimics the output of cdf_readcdf in IDL. Assumes all variables are zvariables.
-    
-    Creates a dictionary of the form:
-    cdf_metadata = {
-        "CDFInfo": CDFInfo()
-        "GlobalAttrs": dict
-        "Variables": {
-            "VARNAME": {
-                "VarInfo": VDRInfo(),
-                "VarAttrs": dict,
-                "VarData": Union[str, np.ndarray]
-                "VDRInfo": VDR
+    with cdfread.CDF(cdf_path, validate=True, string_encoding="utf-8") as cdf:
+        info = asdict(cdf.cdf_info())
+        # For compressed files cdflib reports its temporary decompressed path.
+        info["CDF"] = Path(cdf_path_override if cdf_path_override is not None else cdf_path)
+        metadata = {
+            "CDFInfo": info,
+            "GlobalAttrs": {},
+            "GlobalAttrTypes": {},
+            "Variables": {},
+        }
+        for attribute in info["Attributes"]:
+            for name, scope in attribute.items():
+                if scope != "Global":
+                    continue
+                values = metadata["GlobalAttrs"][name] = {}
+                types = metadata["GlobalAttrTypes"][name] = {}
+                # globalattsget() discards entry numbers when entries have gaps.
+                for entry in range(cdf.attinq(name).max_gr_entry + 1):
+                    try:
+                        value = cdf.attget(name, entry)
+                    except (KeyError, ValueError) as error:
+                        if error.args != ("The entry does not exist",):
+                            raise
+                        continue
+                    values[entry] = value.Data
+                    types[entry] = value.Data_Type
+
+        for name in info["rVariables"] + info["zVariables"]:
+            var_info = asdict(cdf.varinq(name))
+            attrs = {attr: cdf.attget(attr, name)
+                     for attr in cdf.varattsget(name)}
+            variable = {
+                "VarInfo": var_info,
+                "VarAttrs": {attr: value.Data for attr, value in attrs.items()},
+                "VarAttrTypes": {attr: value.Data_Type for attr, value in attrs.items()},
+                "VarData": None if var_info["Last_Rec"] < 0 else cdf.varget(name),
             }
-        }
-    }
-    The "CDFInfo" key contains the output of cdf_info() and can be used for writing new CDFs
-    The "GlobalAttrs" key contains the output of globalattsget()
-    The "Variables" dict contains keys where each key is a variable name and corresponds to a dict containing "VarInfo" (containing the output of varinq()), "VarAttrs" (containing the output of varattsget()), and "VarData" (containing the output of varget())
-    """
-    with cdfread.CDF(str(cdf_path)) as cdf:
-        #cdf=cdfread.CDF(str(cdf_path))
-        cdf_metadata={
-            # TODO rework to avoid using __dict__
-            "CDFInfo":(cdf.cdf_info()).__dict__,
-            "GlobalAttrs":dict_number_pair(cdf.globalattsget()),
-            "Variables":{}
-        }
-        for zvar in cdf_metadata["CDFInfo"]["zVariables"]:
-            var_dict = {}
-            # TODO rework to avoid using __dict__
-            var_dict["VarInfo"] = (cdf.varinq(zvar)).__dict__
-            var_dict["VarAttrs"] = cdf.varattsget(zvar)
-            try:
-                var_dict["VarData"] = cdf.varget(zvar)
-            except ValueError:
-                var_dict["VarData"] = None
-            # Update variable dict to enforce correct datatypes, pad value, and fillval
-            if not skip_var_cast:
-                cdf_metadata["Variables"][zvar] = set_cdf_variable(var_dict)
-            else:
-                cdf_metadata["Variables"][zvar] = var_dict
-    if cdf_metadata["GlobalAttrs"]["Logical_file_id"][0] == " ":
-        # Logical File ID should just be the file name without the file type extension
-        print(f"WARNING: Loaded CDF structure has empty Logical File ID! Using filepath stem: {cdf_metadata["CDFInfo"]["CDF"].stem}")
-        cdf_metadata["GlobalAttrs"]["Logical_file_id"][0] = cdf_metadata["CDFInfo"]["CDF"].stem
-    if cdf_path_override is not None:
-        cdf_metadata["CDFInfo"]["CDF"] = cdf_path_override
-    return cdf_metadata
+            # A read failure for a variable with records must stop the update.
+            metadata["Variables"][name] = (
+                variable if skip_var_cast else set_cdf_variable(variable)
+            )
+
+    if metadata["GlobalAttrs"].get("Logical_file_id") == {0: " "}:
+        metadata["GlobalAttrs"]["Logical_file_id"][0] = Path(cdf_path).stem
+    return metadata
+
 
 def cdf_update_struct(cdf_struct:dict,updates:dict) -> dict:
     """
@@ -342,29 +194,22 @@ def cdf_update_struct(cdf_struct:dict,updates:dict) -> dict:
                 cdf_struct = cdf_update_struct(cdf_struct,new_changes)
             case "rename_var":
                 rename_dict = update_action_obj
-                new_changes = {
-                    "remove_var":[],
-                    "update_var":{},
-                    "update_var_dependencies":rename_dict
-                }
-                for var_oldname in rename_dict.keys():
-                    var_newname = rename_dict[var_oldname]
-                    if cdf_struct["Variables"].get(var_oldname) is not None:
-                        old_var_value=cdf_struct["Variables"][var_oldname]
-                        new_changes["remove_var"].append(var_oldname)
-                        new_changes["update_var"].update({var_newname:old_var_value})
-                    else:
-                        print(f"Variable name \"{var_oldname}\" not found in CDF variables; check if variable as already been renamed")
-                # Update CDFInfo:
-                renamed_vars=rename_dict.copy()
-                # Include variable names which are not changed (value and key are the same):
-                for v in cdf_struct["CDFInfo"]["zVariables"]:
-                    renamed_vars.setdefault(v,v)
-                # Write updated names to a list, preserving order of original zvariables list:
-                new_zVar_list = [renamed_vars[v] for v in cdf_struct["CDFInfo"]["zVariables"]]
-                cdf_struct["CDFInfo"]["zVariables"] = new_zVar_list
-                # Call cdf_update_struct recursively to apply variable and variable attribute changes:
-                cdf_struct = cdf_update_struct(cdf_struct,new_changes)
+                variables = cdf_struct["Variables"]
+                for old_name in rename_dict:
+                    if old_name not in variables:
+                        raise ValueError(f"Variable {old_name!r} does not exist")
+                new_names = [rename_dict.get(name, name) for name in variables]
+                if len(new_names) != len(set(new_names)):
+                    raise ValueError("Renaming would overwrite an existing variable")
+                cdf_struct["Variables"] = dict(zip(new_names, variables.values()))
+                for key in ("rVariables", "zVariables"):
+                    cdf_struct["CDFInfo"][key] = [
+                        rename_dict.get(name, name)
+                        for name in cdf_struct["CDFInfo"].get(key, [])
+                    ]
+                cdf_struct = cdf_update_struct(
+                    cdf_struct, {"update_var_dependencies": rename_dict}
+                )
             case "update_var_dependencies":
                 dep_updates_dict = update_action_obj
                 new_changes = {
@@ -395,21 +240,34 @@ def cdf_update_struct(cdf_struct:dict,updates:dict) -> dict:
                     for attr_oldname in update_action_obj[scope].keys():
                         match scope:
                             case "global":
-                                attr_dict = dict_number_pair(cdf_struct["GlobalAttrs"].get(attr_oldname))
+                                attr_dict = cdf_struct["GlobalAttrs"].get(attr_oldname)
+                                attr_types = cdf_struct.setdefault("GlobalAttrTypes", {})
                             case _:
                                 # assume scope is variable
                                 attr_dict = cdf_struct["Variables"][scope]["VarAttrs"].get(attr_oldname)
+                                attr_types = cdf_struct["Variables"][scope].setdefault("VarAttrTypes", {})
                         if attr_dict is not None:
-                            new_changes["update_attr"][scope].update({update_action_obj[scope][attr_oldname]:attr_dict})
+                            new_name = update_action_obj[scope][attr_oldname]
+                            new_changes["update_attr"][scope].update({new_name:attr_dict})
+                            if attr_oldname in attr_types:
+                                attr_types[new_name] = attr_types[attr_oldname]
                             new_changes["remove_attr"][scope].append(attr_oldname)
                 cdf_struct = cdf_update_struct(cdf_struct,new_changes)
             case "append_attr":
-                new_changes = {}
+                new_changes = {"update_attr": {}}
                 for scope in update_action_obj.keys():
+                    new_changes["update_attr"][scope] = {}
                     for attr_name in update_action_obj[scope]:
                         match scope:
                             case "global":
-                                attr_val = cdf_struct["GlobalAttrs"].get(attr_name)
+                                entries = dict(cdf_struct["GlobalAttrs"].get(attr_name, {}))
+                                additions = update_action_obj[scope][attr_name]
+                                if not isinstance(additions, list):
+                                    additions = [additions]
+                                next_entry = max(entries, default=-1) + 1
+                                entries.update(enumerate(additions, start=next_entry))
+                                new_changes["update_attr"][scope][attr_name] = entries
+                                continue
                             case _:
                                 attr_val = cdf_struct["Variables"][scope]["VarAttrs"].get(attr_name)
                         if type(attr_val) is not list:
@@ -441,6 +299,12 @@ def cdf_update_struct(cdf_struct:dict,updates:dict) -> dict:
                                 cdf_struct["GlobalAttrs"].pop(attr_name)
                             case _:
                                 cdf_struct["Variables"][scope]["VarAttrs"].pop(attr_name)
+                        if not any(attr_name in var["VarAttrs"]
+                                   for var in cdf_struct["Variables"].values()):
+                            cdf_struct["CDFInfo"]["Attributes"] = [
+                                attr for attr in cdf_struct["CDFInfo"].get("Attributes", [])
+                                if attr != {attr_name: "Variable"}
+                            ]
             case "update_CDFInfo_VarInfo":
                 # Update CDFInfo Attributes:
                 att_list_g=[]
@@ -449,7 +313,9 @@ def cdf_update_struct(cdf_struct:dict,updates:dict) -> dict:
                     att_list_element = {ga_key:'Global'}
                     if att_list_element not in att_list_g:
                         att_list_g.append(att_list_element)
-                att_list_v=[]
+                # Keep declared variable attributes even when no variable uses them.
+                att_list_v = [attr for attr in cdf_struct["CDFInfo"].get("Attributes", [])
+                              if "Variable" in attr.values()]
                 for v in cdf_struct["Variables"].keys():
                     # for each variable, update the VarInfo Variable attribute to be the current name of the CDF variable:
                     cdf_struct["Variables"][v]["VarInfo"]["Variable"] = v
@@ -459,8 +325,13 @@ def cdf_update_struct(cdf_struct:dict,updates:dict) -> dict:
                         if att_list_element not in att_list_v:
                             att_list_v.append(att_list_element)
                 cdf_struct["CDFInfo"]["Attributes"] = att_list_g + att_list_v
-                # Reorder variables according to zvariables list:
-                cdf_struct["Variables"] = {varname: cdf_struct["Variables"][varname] for varname in cdf_struct["CDFInfo"]["zVariables"]}
+                # Reconcile both variable lists after additions, removals, or renames.
+                for key, kind in (("rVariables", "rVariable"),
+                                  ("zVariables", "zVariable")):
+                    cdf_struct["CDFInfo"][key] = [
+                        name for name, variable in cdf_struct["Variables"].items()
+                        if variable["VarInfo"].get("Var_Type", "zVariable") == kind
+                    ]
             case _:
                 raise ValueError(f"ERROR: Update action {update_action} not recognized.")
     # Do one last check to make sure global attribute values are all indexed dictionaries:
@@ -512,7 +383,7 @@ def validate_updates_dict(updates:dict):
             raise ValueError(f"Every element of {name} is supposed to be of type: {type_to_enforce}")
     for keyname,value in updates.items():
         match keyname:
-            case "rename_var":
+            case "rename_var" | "update_var_dependencies":
                 _checktype(keyname,value,dict)
                 _checkelementtype(keyname,value.values(),str)
             case "update_var" | "rename_attr" | "update_attr" | "append_attr":
@@ -533,180 +404,246 @@ def validate_updates_dict(updates:dict):
                 raise ValueError(f"Update action not recognized: {keyname}")
     return
 
-def cdf_generate(
-        output_cdf_struct:dict,
-        updates:dict = {}):
+def _prepare_attribute(value, data_type=None):
+    """Return a normalized value and an explicit CDF attribute type token."""
+    if (isinstance(value, (list, tuple)) and len(value) == 2
+            and isinstance(value[1], str) and value[1].upper().startswith("CDF_")):
+        value, data_type = value[0], value[1].upper()
+    if value is None:
+        value, data_type = "", "CDF_CHAR"
+    array = np.asarray(value)
+    if data_type is None:
+        numpy_tokens = {
+            "i1": "CDF_INT1", "i2": "CDF_INT2", "i4": "CDF_INT4",
+            "i8": "CDF_INT8", "u1": "CDF_UINT1", "u2": "CDF_UINT2",
+            "u4": "CDF_UINT4", "f4": "CDF_REAL4", "f8": "CDF_REAL8",
+            "c16": "CDF_EPOCH16",
+        }
+        data_type = ("CDF_CHAR" if array.dtype.kind in "US" else
+                     numpy_tokens.get(array.dtype.str.lstrip("<>=|")))
+    code = getattr(cdfwrite.CDF, data_type, None) if data_type else None
+    if code not in CDF_NUMPY_TYPES:
+        raise ValueError(f"Unsupported CDF attribute type: {data_type or array.dtype}")
+    array = np.asarray(value, dtype=CDF_NUMPY_TYPES[code]).reshape(-1)
+    if array.size == 0:
+        raise ValueError("Numeric CDF attributes must contain at least one value")
+    value = array[0] if array.size == 1 else array
+    # Use Python strings; NumPy string scalar widths are not part of CDF metadata.
+    if code in (51, 52) and array.size == 1:
+        value = str(value)
+    return value, data_type
+
+
+def _attribute_for_write(value, data_type):
+    # Lists let cdflib count attribute elements correctly, including numeric vectors.
+    if isinstance(value, np.ndarray):
+        value = value.tolist()
+    return [value, data_type]
+
+
+def _prepare_cdf_attributes(cdf_struct):
+    """Normalize attributes on a private copy before writing and verification."""
+    global_types = cdf_struct.setdefault("GlobalAttrTypes", {})
+    cdf_struct["GlobalAttrTypes"] = {
+        name: {} for name in cdf_struct["GlobalAttrs"]
+    }
+    for name, entries in cdf_struct["GlobalAttrs"].items():
+        for entry, value in entries.items():
+            entries[entry], data_type = _prepare_attribute(
+                value, global_types.get(name, {}).get(entry)
+            )
+            cdf_struct["GlobalAttrTypes"][name][entry] = data_type
+    for variable in cdf_struct["Variables"].values():
+        types = variable.get("VarAttrTypes", {})
+        variable["VarAttrTypes"] = {}
+        for name, value in variable["VarAttrs"].items():
+            # New bounds/fill values normally use the variable's declared type.
+            data_type = types.get(name)
+            if data_type is None and name in ("FILLVAL", "VALIDMIN", "VALIDMAX"):
+                code = variable["VarInfo"]["Data_Type"]
+                data_type = variable["VarInfo"].get("Data_Type_Description")
+                if data_type is None:
+                    data_type = next(token for token, number in vars(cdfwrite.CDF).items()
+                                     if token.startswith("CDF_") and number == code)
+            value, data_type = _prepare_attribute(value, data_type)
+            variable["VarAttrs"][name] = value
+            variable["VarAttrTypes"][name] = data_type
+
+
+def _cdf_verification_view(cdf_struct):
+    """Select semantic fields; omit writer-generated version and storage offsets.
+
+    Attribute declaration order and compression block sizes can change during a
+    rewrite. Variable order, declared types, dimensions, pads, attributes, and all
+    data must still agree exactly.
     """
-    Takes a CDF dictionary, applies changes specified in the updates dictionary, and writes to the path specified within the CDF dictionary. If a file already exists which shares the same path, a copy is first made in a temporary processing directory.
-
-    The new CDF file is loaded into a separate CDF dictionary, and a comparison is made between the CDF dictionary used the write the file and the CDF dictionary read from the file. If there is a difference detected, a list of differences are recorded, and the newly written CDF is removed. If a CDF with the same name had been moved to the temporary processing directory, is is then moved back to its original location. Finally, an error is thrown to stop the updating process.
-
-    See validate_updates_dict for a description of how the updates dictionary should be formatted.
-    """
-    # Initialize updates dictionary if not passed. Otherwise, validate the updates dict to make sure it's formatted using the correct types.
-    if updates is None:
-        updates = {}
-    else:
-        validate_updates_dict(updates)
-    updates.update({"update_CDFInfo_VarInfo":None})
-
-    # Get target CDF path from the input CDF dictionary. 
-    output_cdf_fp = output_cdf_struct["CDFInfo"]["CDF"]
-    # Force the copyright attribute to match the created CDF:
-    copy_right = (
-        "\nCommon Data Format (CDF)\nhttps://cdf.gsfc.nasa.gov\n"
-        + "Space Physics Data Facility\n"
-        + "NASA/Goddard Space Flight Center\n"
-        + "Greenbelt, Maryland 20771 USA\n"
-        + "(User support: gsfc-cdf-support@lists.nasa.gov)\n"
+    info = cdf_struct["CDFInfo"]
+    result = {
+        "CDFInfo": {key: info[key] for key in (
+            "Encoding", "Majority", "Checksum", "Compressed", "rDim_sizes",
+            "rVariables", "zVariables",
+        ) if key in info},
+        "GlobalAttrs": cdf_struct["GlobalAttrs"],
+        "GlobalAttrTypes": cdf_struct["GlobalAttrTypes"],
+        "Variables": {},
+    }
+    result["CDFInfo"]["Attributes"] = dict(
+        item for attribute in info["Attributes"] for item in attribute.items()
     )
-    output_cdf_struct["CDFInfo"]["Copyright"] = copy_right
-    # Update the CDF dictionary using the updates dictionary
-    output_cdf_struct = cdf_update_struct(output_cdf_struct,updates)
+    for name, variable in cdf_struct["Variables"].items():
+        result["Variables"][name] = {
+            "VarInfo": {key: value for key, value in variable["VarInfo"].items()
+                        if key not in ("Num", "Block_Factor")
+                        and not (key == "Pad" and value is None)},
+            "VarAttrs": variable["VarAttrs"],
+            "VarAttrTypes": variable["VarAttrTypes"],
+            "VarData": variable["VarData"],
+        }
+    return result
 
-    # Check for duplicate attribute names (case insensitive)
-    attr_list_lower = [list(attr_dict.keys())[0].lower() for attr_dict in output_cdf_struct["CDFInfo"]["Attributes"]]
-    if len(attr_list_lower) != len(set(attr_list_lower)):
-        raise AssertionError(f"{output_cdf_fp.name} has a duplicate attribute name in CDF structure! Check case of attribute letters.")
 
-    overwrite_CDF = False
-    output_cdf_tmp_fp = Path("")
-    # If the target CDF already exists, move it to the temporary directory for safekeeping.
-    if output_cdf_fp.exists():
-        overwrite_CDF = True
-        # Make temporary directory to hold original file (if it already exists) while new file is being written and verified:
-        thmsoc_python_root = Path(__file__).resolve().parent.parent.parent
-        thmsoc_python_config = thmsoc_python_root / "thmsoc_python_config.toml"
-        try:
-            with open(thmsoc_python_config, "rb") as f:
-                toml_dict = tomli.load(f)
-                TEMPROOT = Path(toml_dict["paths"]["output_dataroot"])
-        except FileNotFoundError:
-            TEMPROOT = Path("/mydisks/home/thmsoc")
-        tmp_proc_p = Path(f"{TEMPROOT}/tmp_cdf_updater")
-        tmp_proc_p.mkdir(parents=True, exist_ok=True)
-        # Make path for the original file in the temporary directory:
-        output_cdf_tmp_fp = Path(f"{tmp_proc_p}/{output_cdf_fp.name}")
-        # Remove any duplicates of the original file in temporary directory:
-        output_cdf_tmp_fp.unlink(missing_ok=True)
-        # Move existing file to temporary directory:
-        #if is_file_opened(output_cdf_fp):
-        #    raise ValueError("ERROR! file is already open!")
-        shutil.move(src=output_cdf_fp,dst=output_cdf_tmp_fp)
-    try:
-        # Write new CDF file to target directory using updated CDF dictionary:
-        with cdfwrite.CDF(path=output_cdf_fp,cdf_spec=output_cdf_struct["CDFInfo"],delete=True) as cdf_output:
-            # Write Global attributes:
-            cdf_output.write_globalattrs(globalAttrs=output_cdf_struct.get("GlobalAttrs"))
-            # Write Variable attributes:
-            for var in output_cdf_struct["Variables"].keys():
-                cdf_output.write_var(
-                    var_spec=output_cdf_struct["Variables"][var]["VarInfo"],
-                    var_attrs=output_cdf_struct["Variables"][var]["VarAttrs"],
-                    var_data=output_cdf_struct["Variables"][var]["VarData"])
-            # Finally, close the newly written CDF: 
-            cdf_output.close()
-        print(f"{output_cdf_fp.name} has been generated! Validating...")
-        # The updated CDF should currently be in the target directory
-        # Verify update worked correctly; if update failed, delete new CDF in target directory and move old CDF back to target directory, if it existed:
-        updated_cdf_struct = cdf_get_struct(output_cdf_fp)
-        if dict_equals(output_cdf_struct,updated_cdf_struct,"output_cdf_struct","updated_cdf_struct",verbose=True):
-            print(f"{output_cdf_fp.name} passed verification check!")
-            # If original CDF was saved to the processing directory, it can now be removed
-            if overwrite_CDF:
-                print(f"Removing original copy of {output_cdf_fp.name} from temporary processing directory...")
-                output_cdf_tmp_fp.unlink()
-        else:
-            raise ValueError(f"Generated {output_cdf_fp.name} failed verification check")    
-        return
-    except Exception as error:
-        # Remove new file in target directory:
-        output_cdf_fp.unlink()
-        # If original CDF was saved to the processing directory, move it back to the target directory:
-        if overwrite_CDF:
-            shutil.move(
-                src=output_cdf_tmp_fp,
-                dst=output_cdf_fp)
-        raise Exception(f"CDF Update Failed! Reason: {error.args[0]}. Removing temporary CDF file...")
+def _variable_data_for_write(variable, majority):
+    """Arrange logical data in cdflib's storage order without altering it."""
+    info = variable["VarInfo"]
+    data = variable["VarData"]
+    if data is None:
+        return None
+    if majority.lower() == "column_major":
+        # cdflib reads dimensions into NumPy order but writes flat bytes.
+        first_axis = 1 if info["Rec_Vary"] else 0
+        axes = list(range(first_axis)) + list(range(data.ndim - 1, first_axis - 1, -1))
+        data = data.transpose(axes)
+    if info["Data_Type"] in (51, 52):
+        # String field widths count bytes; padding Unicode characters can overrun
+        # a field and corrupt the following record. Bytes also support any rank.
+        width = info["Num_Elements"]
+        strings = [str(value).encode("utf-8") for value in data.flat]
+        if any(len(value) > width for value in strings):
+            raise ValueError(f"String data exceeds the field width for {info['Variable']!r}")
+        data = b"".join(value.ljust(width, b"\x00") for value in strings)
+    if info.get("Sparse", "no_sparse").lower() != "no_sparse":
+        # varget returns virtual as well as physical sparse records.
+        data = [list(range(info["Last_Rec"] + 1)), data]
+    return data
 
-def cdf_load_and_generate(outputcdf_fp:str | Path, mastercdf_fp:str | Path | None = None, updates:dict = {}):
-    if isinstance(outputcdf_fp,str):
-        outputcdf_fp=Path(outputcdf_fp)
-    if outputcdf_fp.exists():
-        print(f"{outputcdf_fp.name} exists; getting existing CDF structure...")
-        # get outputcdf data
-        cdf_output = cdf_get_struct(outputcdf_fp)
+
+def cdf_generate(output_cdf_struct: dict, updates: dict | None = None):
+    """Write and verify a temporary CDF, then atomically replace the destination.
+
+    The temporary directory is beside the destination so replacement stays on the
+    same filesystem. Any write, read, or verification failure leaves the original
+    file intact. Caller-owned structures and update instructions are not mutated.
+    """
+    updates = deepcopy(updates) if updates is not None else {}
+    validate_updates_dict(updates)
+    # TODO: what is the purpose of this? check unittests?
+    updates.pop("update_CDFInfo_VarInfo", None)
+    updates["update_CDFInfo_VarInfo"] = None
+    expected = cdf_update_struct(deepcopy(output_cdf_struct), updates)
+    output_path = Path(expected["CDFInfo"]["CDF"])
+    attributes = [next(iter(attr)).lower()
+                  for attr in expected["CDFInfo"]["Attributes"]]
+    if len(attributes) != len(set(attributes)):
+        raise ValueError(f"{output_path.name} has duplicate attribute names")
+    for variable in expected["Variables"].values():
+        set_cdf_variable(variable)
+    _prepare_cdf_attributes(expected)
+
+    with TemporaryDirectory(prefix=f".{output_path.stem}-", dir=output_path.parent) as directory:
+        temporary_path = Path(directory) / output_path.with_suffix(".cdf").name
+        with cdfwrite.CDF(temporary_path, cdf_spec=expected["CDFInfo"]) as cdf:
+            # Declare attributes first, retaining attributes without any entries.
+            for attribute in expected["CDFInfo"]["Attributes"]:
+                for name, scope in attribute.items():
+                    if scope == "Global":
+                        cdf.write_globalattrs({name: {
+                            entry: _attribute_for_write(
+                                value, expected["GlobalAttrTypes"][name][entry]
+                            ) for entry, value in expected["GlobalAttrs"][name].items()
+                        }})
+                    else:
+                        cdf.write_variableattrs({name: None})
+            for variable in expected["Variables"].values():
+                info = deepcopy(variable["VarInfo"])
+                if isinstance(info.get("Pad"), str):
+                    # cdflib takes the first item of any sequence, including str.
+                    info["Pad"] = [info["Pad"]]
+                cdf.write_var(
+                    var_spec=info,
+                    var_attrs={name: _attribute_for_write(
+                        value, variable["VarAttrTypes"][name]
+                    ) for name, value in variable["VarAttrs"].items()},
+                    var_data=_variable_data_for_write(variable, expected["CDFInfo"]["Majority"]),
+                )
+        print(f"{output_path.name} has been generated! Validating...")
+        actual = cdf_get_struct(temporary_path)
+        if not dict_equals(_cdf_verification_view(expected),
+                           _cdf_verification_view(actual),
+                           "expected", "actual", verbose=True):
+            raise ValueError(f"Generated {output_path.name} failed verification check")
+        temporary_path.replace(output_path)
+    print(f"{output_path.name} passed verification check!")
+
+
+def cdf_load_and_generate(outputcdf_fp: str | Path,
+                          mastercdf_fp: str | Path | None = None,
+                          updates: dict | None = None):
+    """Update an existing file, or create one using the supplied master CDF."""
+    output_path = Path(outputcdf_fp)
+    if output_path.exists():
+        cdf_output = cdf_get_struct(output_path)
     else:
-        print(f"{outputcdf_fp.name} does not exist; attempting to use mastercdf as template...")
-        if mastercdf_fp is not None:
-            if isinstance(mastercdf_fp,str):
-                mastercdf_fp = Path(mastercdf_fp)
-        else:
-            raise ValueError("ERROR! Target CDF does not exist, but mastercdf_fp is not provided! Please provide a filepath to the mastercdf so that a CDF can be created from it.")
-        if not mastercdf_fp.exists():
-            raise ValueError("ERROR! mastercdf_fp does not point to a valid existing filepath! Please check that the mastercdf_fp is correct.")
-        #print("Getting mastercdf struct...")
-        cdf_master = cdf_get_struct(mastercdf_fp,cdf_path_override=outputcdf_fp)
-        # set outputcdf data as mastercdf data
-        cdf_output = cdf_master.copy()
-    print(f"Generating new CDF for {outputcdf_fp.name}...")
-    cdf_generate(
-        output_cdf_struct=cdf_output,
-        updates=updates)
-    return
+        if mastercdf_fp is None:
+            raise ValueError("The output CDF does not exist; provide mastercdf_fp as a template")
+        master_path = Path(mastercdf_fp)
+        if not master_path.is_file():
+            raise ValueError(f"The master CDF does not exist: {master_path}")
+        cdf_output = cdf_get_struct(master_path, cdf_path_override=output_path)
+    cdf_generate(cdf_output, updates)
+
 
 def cdf_updater(
-        outputcdf_fp: str | Path | list[str | Path] | None = None,
+        outputcdf_fp: str | Path | list[str] | list[Path] | list[str | Path] | None = None,
         outputcdflist_fp: str | Path | None = None,
         mastercdf_fp: str | Path | None = None, 
-        updates: dict = {},
+        updates: dict | None = None,
         num_parallel_jobs: int = 1):
-    """
-    Generates one or more CDF file(s) by using an existing CDF (or mastercdf) file as a template, copying the CDF file's contents, and then by applying changes specified by a structure containing update instructions. Creates updated file in temporary directory to prevent file overwrites in the event of update errors. If no update errors detected, moves file from temporary directory to destination directory. 
+    """Safely update one or more CDF files using ordered update instructions.
 
-    The target CDF file path \"outputcdf_fp\" is checked first to see if the file path points to an already existing file; the file exists, then the function attempts to re-create the target CDF file with the applied updates. If the target CDF file path does not point to an existing file, then a new file is created using the provided mastercdf filepath mastercdf_fp as a template.  
-
-    First, it checks if the outputcdf_fp points to an already existing CDF file; if it does,  
-    Set output_cdf_strs to mastercdf_str to update mastercdf in-place
+    Existing output files supply their own data and metadata. Missing output
+    files use mastercdf_fp as a template. Each file is replaced only after the
+    temporary CDF passes verification; a batch failure does not undo files that
+    have already passed verification.
 
     Parameters
     ----------
-    outputcdf_fp : str | Path | list[str | Path] | None = None
-        The output CDF file path(s). If string path or list of string paths is provided, attempts to parse string as Path object. If None, uses input CDF file path(s) as output CDF file path(s).
-    outputcdflist_fp: str | Path | None = None
-        A file containing the path to each output file, line separated. If set, overrides outputcdf_fp.
-    mastercdf_fp : str | Path | None = None
-        The mastercdf file path(s). If a string path is provided, attempts to parse string as Path object. 
-    updates : dict
-        The update instructions. If left as None, attempts to update the output CDFs using the mastercdf metadata, provided they share the same variables.
+    outputcdf_fp : str, Path, or list of paths, optional
+        Destination files. If omitted, update mastercdf_fp in place.
+    outputcdflist_fp : str or Path, optional
+        Text file containing one destination path per line. Overrides
+        outputcdf_fp; blank lines are ignored.
+    mastercdf_fp : str or Path, optional
+        Template for destination files that do not exist yet.
+    updates : dict, optional
+        Actions in the format described by validate_updates_dict, applied in
+        insertion order. None leaves the data and metadata unchanged.
+    num_parallel_jobs : int, optional
+        Maximum worker threads. Values less than one use one worker.
 
-        The updates dictionary has a specific format (see validate_updates_dict), where each key is an update action and each value contains the parameters required for the update. Each update action is completed in the order they are defined.
-    num_parallel_jobs : int = 1
-        Specifies the max number of jobs to run in parallel; defaults to 1 if the provided value is less than 1
     """
-    #try:
-    output_filelist = []
-    if outputcdflist_fp is None:
-        # If output CDF path not provided, use mastercdf path instead
-        if outputcdf_fp is None:
-            print("Output CDF filepath not provided; updating mastercdf in-place instead...")
-            if mastercdf_fp is not None:
-                if isinstance(mastercdf_fp,str):
-                    mastercdf_fp = Path(mastercdf_fp)
-                    outputcdf_fp = mastercdf_fp
-            else:
-                # If neither CDF paths have been passed, throw error: 
-                raise ValueError("ERROR! Either the mastercdf_fp or the outputcdf_fp must be provided!")
+    if outputcdflist_fp is not None:
+        output_filelist = [Path(line.strip()) for line in
+                           Path(outputcdflist_fp).read_text(encoding="utf-8").splitlines()
+                           if line.strip()]
     else:
-        if isinstance(outputcdflist_fp,str):
-            outputcdflist_fp = Path(outputcdflist_fp)
-        with open(outputcdflist_fp, 'r') as file:
-            # Read all lines into a list
-            output_filelist = file.readlines()
-    # If output CDF path not passed as list, cast as list:
-    if isinstance(outputcdf_fp,(str,Path)):
-        output_filelist = [outputcdf_fp]
-    if len(output_filelist) == 0:
+        if outputcdf_fp is None:
+            outputcdf_fp = mastercdf_fp
+        if outputcdf_fp is None:
+            raise ValueError("Either mastercdf_fp or outputcdf_fp must be provided")
+        if isinstance(outputcdf_fp, (str, Path)):
+            outputcdf_fp = [outputcdf_fp]
+        output_filelist = [Path(path) for path in outputcdf_fp]
+    if not output_filelist:
         raise ValueError("Output list has no entries. The output paths were not set properly.")
     max_workers=1
     if (len(output_filelist) > 1) and (num_parallel_jobs > 1):
@@ -725,6 +662,8 @@ def cdf_updater(
                 outputcdf_fp=outputcdf_fp_current,
                 mastercdf_fp=mastercdf_fp,
                 updates=updates) for outputcdf_fp_current in output_filelist]
+            for future in concurrent.futures.as_completed(futures_iterable):
+                future.result()
     print("Done!")
     return
 

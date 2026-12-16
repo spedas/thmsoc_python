@@ -18,6 +18,256 @@ CDF_NUMPY_TYPES = {
     32: np.complex128, 51: np.str_, 52: np.str_,
 }
 
+GLOBAL_ATT_REQ = {x.lower():x for x in [
+    'Data_type','Data_version','Descriptor','Instrument_type',
+    'Logical_file_id','Logical_source','Logical_source_description',
+    'Mission_group','PI_affiliation','PI_name','Source_name',
+    'TEXT','Acknowledgement','Discipline','Data_processing_level',
+    'DOI','File_naming_convention','Generated_by','Generation_date',
+    'HTTP_LINK','LINK_TEXT','LINK_TITLE','MODS','Project',
+    'Rules_of_use','spase_DatasetResourceID',
+    'Time_resolution','Parents','TITLE']}
+
+VARIABLE_ATT_REQ = {x.lower():x for x in [
+    'CATDESC','COORDINATE_SYSTEM',
+    'DEPEND_0','DEPEND_1','DEPEND_2','DEPEND_3',
+    'DISPLAY_TYPE','FIELDNAM','FILLVAL',
+    'FORMAT','FORM_PTR',
+    'LABLAXIS','LABL_PTR_1','LABL_PTR_2','LABL_PTR_3',
+    'UNITS','UNIT_PTR','VALIDMIN','VALIDMAX',
+    'VAR_TYPE','DICT_KEY','SCALETYP','SCAL_PTR',
+    'VAR_NOTES','AVG_TYPE','MONOTON',
+    'SCALEMIN','SCALEMAX','SI_CONVERSION',
+    'TIME_BASE','TIME_SCALE','LEAP_SECONDS_INCLUDED',
+    'ABSOLUTE_ERROR','BIN_LOCATION','REFERENCE_POSITION',
+    'RELATIVE_ERROR','RESOLUTION']}
+
+
+def _makecdffilelist(cdf_fp: str | Path | list[str] | list[Path] | list[str | Path] | None = None,
+                     cdf_template_fp: str | Path | None = None,
+                     cdflist_fp: str | Path | None = None,
+                     use_template_as_backup: bool = False):
+    """Helper function to handle input arguments"""
+    
+    if cdflist_fp is not None:
+        cdffilelist = [Path(line.strip()) for line in
+                       Path(outputcdflist_fp).read_text(encoding="utf-8").splitlines()
+                       if line.strip()]
+    else:
+        if cdf_fp is None:
+            if use_template_as_backup and cdf_template_fp is None:
+                raise ValueError("Template CDF is required.")
+            cdf_fp = cdf_template_fp
+        if cdf_fp is None:
+            raise ValueError("Either CDF filepath or template CDF filepath must be provided.")
+        if isinstance(cdf_fp, (str, Path)):
+            cdf_fp = [cdf_fp]
+        cdffilelist = [Path(path) for path in cdf_fp]
+    if not cdffilelist:
+        raise ValueError("Output list has no entries. The output paths were not set properly.")
+    return cdffilelist
+
+
+def cdf_check_istp_attribute_case(cdf_fp):
+    cdf_struct = cdf_get_struct(cdf_fp,skip_var_data=True)
+    updates = {"rename_attr":dict()}
+    for gattname in cdf_struct["GlobalAttrs"].keys():
+        if gattname.lower() in GLOBAL_ATT_REQ.keys():
+            if gattname != GLOBAL_ATT_REQ[gattname.lower()]:
+                # gattname is not ISTP compliant case
+                if "global" not in updates["rename_attr"].keys():
+                    updates["rename_attr"]["global"] = dict()
+                updates["rename_attr"]["global"].update(
+                    {gattname:GLOBAL_ATT_REQ[gattname.lower()]})
+    for vname in cdf_struct["Variables"].keys():
+        for vattname in cdf_struct["Variables"][vname].keys():
+            if vattname.lower() in VARIABLE_ATT_REQ.keys():
+                if vattname != VARIABLE_ATT_REQ[vattname.lower()]:
+                    # vattname is not ISTP compliant case
+                    if vname not in updates["rename_attr"].keys():
+                        updates["rename_attr"][vname] = dict()
+                    updates["rename_attr"][vname].update(
+                        {vattname:VARIABLE_ATT_REQ[vattname.lower()]})
+    if updates == {"rename_attr":dict()}:
+        return dict()
+    else:
+        return updates
+
+
+def cdf_check_istp(cdf_fp: str | Path | list[str] | list[Path] | list[str | Path] | None = None,
+                   cdflist_fp: str | Path | None = None,
+                   num_parallel_jobs: int = 1,
+                   display=False):
+    """Check that attribute names are ISTP compliant
+    
+    Returns updates dict containing renames required for compliance.
+    """
+    cdf_filelist = _makecdffilelist(cdf_fp=cdf_fp,
+                                    cdflist_fp=cdflist_fp,
+                                    use_template_as_backup=False)
+    max_workers=1
+    if (len(cdf_filelist) > 1) and (num_parallel_jobs > 1):
+        max_workers = num_parallel_jobs
+    updates_list = []
+    if max_workers==1:
+        for cdf_fp_current in cdf_filelist:
+            updates_list.append(cdf_check_istp_attribute_case(cdf_fp=cdf_fp_current))
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures_iterable = [executor.submit(
+                cdf_check_istp_attribute_case,cdf_fp=cdf_fp_current,) 
+                for cdf_fp_current in cdf_filelist]
+            for future in concurrent.futures.as_completed(futures_iterable):
+                updates_list.append(future.result())     
+    updates = dict()
+    for update_addition in updates_list:
+        if isinstance(update_addition,dict):
+            for update_action,update_action_dict in update_addition.items():
+                if update_action not in updates.keys():
+                    updates[update_action] = dict()
+                if isinstance(update_action_dict,dict):
+                    for scope,scope_update_action_dict in update_action_dict.items():
+                        if scope not in updates[update_action].keys():
+                            updates[update_action][scope] = dict()
+                        if isinstance(updates[update_action][scope],dict):
+                            updates[update_action][scope].update(scope_update_action_dict)
+                        else:
+                            TypeError("Got wrong type for update dict action scope dict")
+                else:
+                    raise TypeError("Got wrong type for update dict action value")
+        else:
+            raise TypeError("Got wrong type for update dict.")
+    if display:
+        print(updates)
+    return updates
+
+
+def _flexible_eq(value1,value2):
+    equal = False
+    if isinstance(value1, dict) and isinstance(value2, dict):
+        if value1.keys() == value2.keys():
+            return all(_flexible_eq(value1[key], value2[key])
+                        for key in value1)
+    elif isinstance(value1, np.ndarray) and isinstance(value2, np.ndarray):
+        if value1.shape == value2.shape and value1.dtype == value2.dtype:
+            if value1.dtype.kind == "O":
+                return all(_flexible_eq(a, b)
+                            for a, b in zip(value1.flat, value2.flat))
+            equal = np.array_equal(
+                value1, value2, equal_nan=value1.dtype.kind in "fc"
+            )
+    elif isinstance(value1, (list, tuple)) and type(value1) is type(value2):
+        if len(value1) == len(value2):
+            return all(_flexible_eq(a, b) for (a, b) in enumerate(zip(value1, value2)))
+    elif np.isscalar(value1) and np.isscalar(value2):
+        if isinstance(value1, np.generic) and isinstance(value2, np.generic):
+            if value1.dtype != value2.dtype:
+                return False
+        equal = np.array_equal(value1, value2)
+        if not equal and all(isinstance(value, (float, complex, np.inexact))
+                                for value in (value1, value2)):
+            equal = np.array_equal(value1, value2, equal_nan=True)
+    elif type(value1) is type(value2):
+        equal = value1 == value2
+    return bool(equal)
+
+
+def cdf_get_metadata_variation(cdf_fp: str | Path | list[str] | list[Path] | list[str | Path] | None = None,
+                               cdflist_fp: str | Path | None = None,
+                               num_parallel_jobs: int = 1,
+                               display=False):
+    """Check for variations in variable names"""
+    cdf_filelist = _makecdffilelist(cdf_fp=cdf_fp,
+                                    cdflist_fp=cdflist_fp,
+                                    use_template_as_backup=False)
+    max_workers=1
+    if (len(cdf_filelist) > 1) and (num_parallel_jobs > 1):
+        max_workers = num_parallel_jobs
+
+    struct_list = []
+    if max_workers==1:
+        for cdf_fp_current in cdf_filelist:
+                struct_list.append(cdf_get_struct(cdf_fp_current,skip_var_data=True))
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures_iterable = [executor.submit(
+                cdf_get_struct,cdf_path=cdf_fp_current,skip_var_data=True) 
+                for cdf_fp_current in cdf_filelist]
+            for future in concurrent.futures.as_completed(futures_iterable):
+                struct_list.append(future.result())     
+
+    variations_struct = {'variable names':dict()}
+    for cdf_struct in struct_list:
+        scopelist = ['global']
+        for vname in cdf_struct["Variables"].keys():
+            scopelist.append(vname)
+        for scope in scopelist:
+            if scope == 'global':
+                scope_attr_dict = cdf_struct["GlobalAttrs"]
+            else:
+                scope_attr_dict = cdf_struct["Variables"][scope]["VarAttrs"]
+
+            names_key = f'{scope} attribute names'
+            values_key = f'{scope} attribute values'
+            if names_key not in variations_struct.keys():
+                variations_struct[names_key] = dict()
+            if values_key not in variations_struct.keys():
+                variations_struct[values_key] = dict()
+
+            for attr_name, attr_value in scope_attr_dict.items():
+                # attribute names:
+                if attr_name.lower() not in variations_struct[names_key].keys():
+                    variations_struct[names_key][attr_name.lower()] = [attr_name]
+                else:
+                    attr_name_variations = variations_struct[names_key][attr_name.lower()]
+                    if attr_name not in attr_name_variations:
+                        attr_name_variations.append(attr_name)
+                        variations_struct[names_key][attr_name.lower()] = attr_name_variations
+                
+                # attribute values:
+                date_specific_attr = (scope == 'global' and attr_name.lower() in ['logical_file_id','generation_date'])
+                if not date_specific_attr:                    
+                    if attr_name.lower() not in variations_struct[values_key].keys():
+                        variations_struct[values_key][attr_name.lower()] = [attr_value]
+                    else:
+                        attr_value_variations = variations_struct[values_key][attr_name.lower()]
+                        is_in_attr_value_variations = False
+                        for vv in attr_value_variations:
+                            if _flexible_eq(attr_value,vv):
+                                is_in_attr_value_variations = True
+                        if not is_in_attr_value_variations:
+                            attr_value_variations.append(attr_value)
+                            variations_struct[values_key][attr_name.lower()] = attr_value_variations
+            
+        # check variable names
+        for vname in cdf_struct["Variables"].keys():
+            if vname.lower() not in variations_struct['variable names'].keys():
+                variations_struct['variable names'][vname.lower()] = [vname]
+            else:
+                var_name_variations = variations_struct['variable names'][vname.lower()]
+                if vname not in var_name_variations:
+                    var_name_variations.append(vname)
+                    variations_struct['variable names'][vname.lower()] = var_name_variations
+        
+    variation_cats_to_pop = []
+    for variations_cat, variations_cat_dict in variations_struct.items():
+        variations_to_pop = []
+        for variation_name, variation_list in variations_cat_dict.items():
+            if len(variation_list) == 1:
+                variations_to_pop.append(variation_name)
+        for variation_name in variations_to_pop:
+            variations_cat_dict.pop(variation_name,None)
+        
+        if len(variations_cat_dict.keys()) == 0:
+            variation_cats_to_pop.append(variations_cat)
+    for variations_cat in variation_cats_to_pop:
+        variations_struct.pop(variations_cat,None)
+
+    if display:
+        print(variations_struct)
+    
+    return variations_struct
+
 
 def set_cdf_variable(cdf_variable: dict) -> dict:
     """Cast variable data to its declared CDF type without changing metadata.
@@ -91,7 +341,8 @@ def dict_number_pair(dict_to_convert: dict) -> dict:
 
 def cdf_get_struct(cdf_path: str | Path,
                    cdf_path_override: str | Path | None = None,
-                   skip_var_cast: bool = False) -> dict:
+                   skip_var_cast: bool = False,
+                   skip_var_data: bool = False) -> dict:
     """Read every CDF variable, including unused and empty support variables.
 
     Attribute values remain available in GlobalAttrs and VarAttrs. Their original
@@ -133,7 +384,7 @@ def cdf_get_struct(cdf_path: str | Path,
                 "VarInfo": var_info,
                 "VarAttrs": {attr: value.Data for attr, value in attrs.items()},
                 "VarAttrTypes": {attr: value.Data_Type for attr, value in attrs.items()},
-                "VarData": None if var_info["Last_Rec"] < 0 else cdf.varget(name),
+                "VarData": None if var_info["Last_Rec"] < 0 or skip_var_data else cdf.varget(name),
             }
             # A read failure for a variable with records must stop the update.
             metadata["Variables"][name] = (
@@ -149,7 +400,6 @@ def cdf_update_struct(cdf_struct:dict,updates:dict) -> dict:
     """
     Update CDF dictionary recursively using update instructions. Returns updated CDF dictionary.
     """
-    
     for update_action in updates.keys():
         update_action_obj=updates[update_action]
         match update_action:
@@ -433,13 +683,11 @@ def _prepare_attribute(value, data_type=None):
         value = str(value)
     return value, data_type
 
-
 def _attribute_for_write(value, data_type):
     # Lists let cdflib count attribute elements correctly, including numeric vectors.
     if isinstance(value, np.ndarray):
         value = value.tolist()
     return [value, data_type]
-
 
 def _prepare_cdf_attributes(cdf_struct):
     """Normalize attributes on a private copy before writing and verification."""
@@ -469,7 +717,6 @@ def _prepare_cdf_attributes(cdf_struct):
             variable["VarAttrs"][name] = value
             variable["VarAttrTypes"][name] = data_type
 
-
 def _cdf_verification_view(cdf_struct):
     """Select semantic fields; omit writer-generated version and storage offsets.
 
@@ -492,15 +739,12 @@ def _cdf_verification_view(cdf_struct):
     )
     for name, variable in cdf_struct["Variables"].items():
         result["Variables"][name] = {
-            "VarInfo": {key: value for key, value in variable["VarInfo"].items()
-                        if key not in ("Num", "Block_Factor")
-                        and not (key == "Pad" and value is None)},
+            "VarInfo": {key: value for key, value in variable["VarInfo"].items() if key not in "Pad"}, #if key not in ("Num", "Block_Factor") and not (key == "Pad" and value is None)
             "VarAttrs": variable["VarAttrs"],
             "VarAttrTypes": variable["VarAttrTypes"],
             "VarData": variable["VarData"],
         }
     return result
-
 
 def _variable_data_for_write(variable, majority):
     """Arrange logical data in cdflib's storage order without altering it."""
@@ -587,12 +831,15 @@ def cdf_generate(output_cdf_struct: dict, updates: dict | None = None):
 
 def cdf_load_and_generate(outputcdf_fp: str | Path,
                           mastercdf_fp: str | Path | None = None,
-                          updates: dict | None = None):
+                          updates: dict | None = None,
+                          file_creation_forbidden: bool = False):
     """Update an existing file, or create one using the supplied master CDF."""
     output_path = Path(outputcdf_fp)
     if output_path.exists():
         cdf_output = cdf_get_struct(output_path)
     else:
+        if file_creation_forbidden:
+            raise ValueError(f"Target file {output_path} does not exist and file creation is forbidden; exiting...")
         if mastercdf_fp is None:
             raise ValueError("The output CDF does not exist; provide mastercdf_fp as a template")
         master_path = Path(mastercdf_fp)
@@ -601,13 +848,37 @@ def cdf_load_and_generate(outputcdf_fp: str | Path,
         cdf_output = cdf_get_struct(master_path, cdf_path_override=output_path)
     cdf_generate(cdf_output, updates)
 
+def cdf_update_master_and_data(mastercdf_new_fp: str | Path | None = None,
+                               mastercdf_prod_fp: str | Path | None = None,
+                               outputcdflist_fp: str | Path | None = None,
+                               updates: dict | None = None,
+                               num_parallel_jobs: int = 1):
+    """Queue a mastercdf to be updated/created first, and then update a list of files using the new mastercdf."""
+    import datetime as dt
+    from datetime import timezone
+    time_start = dt.datetime.now(timezone.utc)
+    # Update mastercdf first:
+    cdf_updater(outputcdf_fp=mastercdf_new_fp,
+                mastercdf_fp=mastercdf_prod_fp,
+                updates=updates)
 
-def cdf_updater(
-        outputcdf_fp: str | Path | list[str] | list[Path] | list[str | Path] | None = None,
-        outputcdflist_fp: str | Path | None = None,
-        mastercdf_fp: str | Path | None = None, 
-        updates: dict | None = None,
-        num_parallel_jobs: int = 1):
+    # the script should raise an error if there was an issue updating the mastercdf. Assuming it is good,
+    # update all of the files according to the filelist:
+    cdf_updater(outputcdflist_fp=outputcdflist_fp,
+                updates=updates,
+                num_parallel_jobs=num_parallel_jobs,
+                file_creation_forbidden=True)
+    time_end = dt.datetime.now(timezone.utc)
+    time_duration = (time_end-time_start).total_seconds()/3600.0
+    print(f"Update Complete. Total elapsed time: {time_duration} hours.")
+
+
+def cdf_updater(outputcdf_fp: str | Path | list[str] | list[Path] | list[str | Path] | None = None,
+                outputcdflist_fp: str | Path | None = None,
+                mastercdf_fp: str | Path | None = None,
+                updates: dict | None = None,
+                num_parallel_jobs: int = 1,
+                file_creation_forbidden: bool = False):
     """Safely update one or more CDF files using ordered update instructions.
 
     Existing output files supply their own data and metadata. Missing output
@@ -631,20 +902,12 @@ def cdf_updater(
         Maximum worker threads. Values less than one use one worker.
 
     """
-    if outputcdflist_fp is not None:
-        output_filelist = [Path(line.strip()) for line in
-                           Path(outputcdflist_fp).read_text(encoding="utf-8").splitlines()
-                           if line.strip()]
-    else:
-        if outputcdf_fp is None:
-            outputcdf_fp = mastercdf_fp
-        if outputcdf_fp is None:
-            raise ValueError("Either mastercdf_fp or outputcdf_fp must be provided")
-        if isinstance(outputcdf_fp, (str, Path)):
-            outputcdf_fp = [outputcdf_fp]
-        output_filelist = [Path(path) for path in outputcdf_fp]
-    if not output_filelist:
-        raise ValueError("Output list has no entries. The output paths were not set properly.")
+    
+    output_filelist = _makecdffilelist(cdf_fp=outputcdf_fp,
+                                       cdf_template_fp=mastercdf_fp,
+                                       cdflist_fp=outputcdflist_fp,
+                                       use_template_as_backup=True)
+    
     max_workers=1
     if (len(output_filelist) > 1) and (num_parallel_jobs > 1):
         max_workers = num_parallel_jobs
@@ -654,82 +917,140 @@ def cdf_updater(
             cdf_load_and_generate(
                 outputcdf_fp=outputcdf_fp_current,
                 mastercdf_fp=mastercdf_fp,
-                updates=updates)
+                updates=updates,
+                file_creation_forbidden=file_creation_forbidden)
     else:
         with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
             futures_iterable = [executor.submit(
                 cdf_load_and_generate,
                 outputcdf_fp=outputcdf_fp_current,
                 mastercdf_fp=mastercdf_fp,
-                updates=updates) for outputcdf_fp_current in output_filelist]
+                updates=updates,
+                file_creation_forbidden=file_creation_forbidden) for outputcdf_fp_current in output_filelist]
             for future in concurrent.futures.as_completed(futures_iterable):
                 future.result()
     print("Done!")
     return
 
 if __name__ == "__main__":
-    # Remove old mastercdf if it exists:
-    mastercdf_dir = "C:/Users/DC/Documents/Projects/thmsoc_svn/src/mastercdfs/thg"
-    path_lrv_old = f"{mastercdf_dir}/thg_l2_mag_lrv_00000000_v01.cdf"
-    path_lrv_new = f"{mastercdf_dir}/thg_l2_mag_lrv_1min_00000000_v01.cdf"
-    path_snkq_old = f"{mastercdf_dir}/thg_l2_mag_snkq_00000000_v01.cdf"
-    path_snkq_new = f"{mastercdf_dir}/thg_l2_mag_snkq_1min_00000000_v01.cdf"
+    import os
+    outputcdflist_fp = Path("C:/Users/DC/Documents/Projects/thmsoc_python_tasks/task_49/metadata_update_20261214_files.txt")
+    outputcdflist_fp.unlink(missing_ok=True)
+    
+    datacdf_dir = "C:/Users/DC/Documents/Projects/thmsoc_python_tasks/task_49/lrv_1min/2025"
+    datacdf_fp = os.listdir(datacdf_dir)
+    
+    with open(outputcdflist_fp, 'w') as f:
+        for fp in datacdf_fp:
+            f.write(f"{datacdf_dir}/{fp}\n")
 
-    Path(path_lrv_new).unlink(missing_ok=True)
-    # Re-create it using cdf_updater:
-    cdf_updater(
-        mastercdf_fp=path_lrv_old, 
-        outputcdf_fp=path_lrv_new, 
-        updates={
-            "update_logicalsource":"thg_l2_mag_lrv_1min",
-            "update_attr":{
-                "global":{
-                    'Time_resolution':'1 minute',
-                    'Generation_date':'20260827',
-                    'spase_DatasetResourceID':' ',
-                    'Logical_source_description':'Higher latitude chain (Lat 64.2, Long 338.3), Ground-based Vector Magnetic Field at Leirvogur, Iceland, 1 minute resolution data.',
-                    'MODS':'Rev-2026-08-27 (dcarpenter): CDF template created.',
-                    'TEXT':'Ground based observatory, affiliated with Science Institute, University of Iceland. Data is preliminary 1 minute resolution data.'   
-                },
-                "thg_mag_lrv_1min_compno":{
-                    'CATDESC':'Array containing index of H (North), E (East), and Z (vertically down) magnetic field components.',
-                    'FIELDNAM':'HEZ Component Number'
-                },
-                "thg_mag_lrv_1min_time":{
-                    'CATDESC':'UTC time, measured in seconds, since 01-Jan-1970 00:00:00',
-                    'FIELDNAM':'Time'
-                }
-            }
-        })
-    # Do the same for SNKQ
-    Path(path_snkq_new).unlink(missing_ok=True)
-    cdf_updater(
-        mastercdf_fp=path_snkq_old, 
-        outputcdf_fp=path_snkq_new,
-        updates={
-            "update_logicalsource":"thg_l2_mag_snkq_1min",
-            "update_attr":{
-                "global":{
-                    'Time_resolution':'1 minute',
-                    'Generation_date':'20260827',
-                    'spase_DatasetResourceID':' ',
-                    'Logical_source_description':'Higher latitude chain (Lat 56.5, Long 280.8), Ground-based Vector Magnetic Field at Sanikiluaq, Canada, 1 minute, CARISMA network',
-                    'MODS':'Rev-2026-08-27 (dcarpenter): CDF template created.',
-                    'TEXT':'THEMIS Ground Based Observatory part of the THEMIS GBO effort. Retrieved via NRCAN FDSN web service. Data transmitted via GOES Primary.'
-                },
-                'thg_magh_snkq_1min':{
-                    'DISPLAY_TYPE':'time_series>y=thg_magh_snkq_1min(0)',
-                },
-                'thg_magd_snkq_1min':{
-                    'DISPLAY_TYPE':'time_series>y=thg_magd_snkq_1min(0)',
-                },
-                'thg_magz_snkq_1min':{
-                    'DISPLAY_TYPE':'time_series>y=thg_magz_snkq_1min(0)',
-                }
-            }
-        })
-    print("Loading new LRV structure:")
-    lrv_struct = cdf_get_struct(cdf_path=Path(path_lrv_new))
-    print("Loading new SNKQ structure:")
-    snkq_struct = cdf_get_struct(cdf_path=Path(path_snkq_new))
+    mastercdf_dir = Path("C:/Users/DC/Documents/Projects/thmsoc_svn/src/mastercdfs/thg")
+    mastercdf_prod_fp = mastercdf_dir / "thg_l2_mag_lrv_00000000_v01.cdf"
+    mastercdf_new_fp = mastercdf_dir / "thg_l2_mag_lrv_1min_00000000_v01.cdf"
+
+    updates = cdf_check_istp(cdflist_fp=outputcdflist_fp,num_parallel_jobs=40,display=True)
+
+    variations_dict = cdf_get_metadata_variation(cdflist_fp=outputcdflist_fp,num_parallel_jobs=40,display=True)
+
+    # updates={
+    #     "update_logicalsource":"thg_l2_mag_lrv_1min",
+    #     "rename_attr":{
+    #         "global":{
+    #             'Spase_datasetresourceid':'spase_DatasetResourceID'
+    #         }
+    #     },
+    #     "update_attr":{
+    #         "global":{
+    #             'Time_resolution':'1 minute',
+    #             'Generation_date':'20260827',
+    #             'spase_DatasetResourceID':' ',
+    #             'Logical_source_description':'Higher latitude chain (Lat 64.2, Long 338.3), Ground-based Vector Magnetic Field at Leirvogur, Iceland, 1 minute resolution data.',
+    #             'MODS':'Rev-2026-08-27 (dcarpenter): CDF template created.',
+    #             'TEXT':'Ground based observatory, affiliated with Science Institute, University of Iceland. Data is preliminary 1 minute resolution data.'
+    #             },
+    #         "thg_mag_lrv_1min_compno":{
+    #             'CATDESC':'Array containing index of H (North), E (East), and Z (vertically down) magnetic field components.',
+    #             'FIELDNAM':'HEZ Component Number'
+    #             },
+    #         "thg_mag_lrv_1min_time":{
+    #             'CATDESC':'UTC time, measured in seconds, since 01-Jan-1970 00:00:00',
+    #             'FIELDNAM':'Time'
+    #             }
+    #         }
+    #     }
+    
+    # cdf_update_master_and_data(mastercdf_new_fp=mastercdf_new_fp,
+    #                            mastercdf_prod_fp=mastercdf_prod_fp,
+    #                            outputcdflist_fp=outputcdflist_fp,
+    #                            updates=updates,
+    #                            num_parallel_jobs=40)
+
+
+    
+    # # Remove old mastercdf if it exists:
+    # mastercdf_dir = "C:/Users/DC/Documents/Projects/thmsoc_svn/src/mastercdfs/thg"
+    # path_lrv_old = f"{mastercdf_dir}/thg_l2_mag_lrv_00000000_v01.cdf"
+    # path_lrv_new = f"{mastercdf_dir}/thg_l2_mag_lrv_1min_00000000_v01.cdf"
+    # path_snkq_old = f"{mastercdf_dir}/thg_l2_mag_snkq_00000000_v01.cdf"
+    # path_snkq_new = f"{mastercdf_dir}/thg_l2_mag_snkq_1min_00000000_v01.cdf"
+
+
+
+    # Path(path_lrv_new).unlink(missing_ok=True)
+    # # Re-create it using cdf_updater:
+    # cdf_updater(
+    #     mastercdf_fp=path_lrv_old, 
+    #     outputcdf_fp=path_lrv_new, 
+    #     updates={
+    #         "update_logicalsource":"thg_l2_mag_lrv_1min",
+    #         "update_attr":{
+    #             "global":{
+    #                 'Time_resolution':'1 minute',
+    #                 'Generation_date':'20260827',
+    #                 'spase_DatasetResourceID':' ',
+    #                 'Logical_source_description':'Higher latitude chain (Lat 64.2, Long 338.3), Ground-based Vector Magnetic Field at Leirvogur, Iceland, 1 minute resolution data.',
+    #                 'MODS':'Rev-2026-08-27 (dcarpenter): CDF template created.',
+    #                 'TEXT':'Ground based observatory, affiliated with Science Institute, University of Iceland. Data is preliminary 1 minute resolution data.'   
+    #             },
+    #             "thg_mag_lrv_1min_compno":{
+    #                 'CATDESC':'Array containing index of H (North), E (East), and Z (vertically down) magnetic field components.',
+    #                 'FIELDNAM':'HEZ Component Number'
+    #             },
+    #             "thg_mag_lrv_1min_time":{
+    #                 'CATDESC':'UTC time, measured in seconds, since 01-Jan-1970 00:00:00',
+    #                 'FIELDNAM':'Time'
+    #             }
+    #         }
+    #     })
+    # # Do the same for SNKQ
+    # Path(path_snkq_new).unlink(missing_ok=True)
+    # cdf_updater(
+    #     mastercdf_fp=path_snkq_old, 
+    #     outputcdf_fp=path_snkq_new,
+    #     updates={
+    #         "update_logicalsource":"thg_l2_mag_snkq_1min",
+    #         "update_attr":{
+    #             "global":{
+    #                 'Time_resolution':'1 minute',
+    #                 'Generation_date':'20260827',
+    #                 'spase_DatasetResourceID':' ',
+    #                 'Logical_source_description':'Higher latitude chain (Lat 56.5, Long 280.8), Ground-based Vector Magnetic Field at Sanikiluaq, Canada, 1 minute, CARISMA network',
+    #                 'MODS':'Rev-2026-08-27 (dcarpenter): CDF template created.',
+    #                 'TEXT':'THEMIS Ground Based Observatory part of the THEMIS GBO effort. Retrieved via NRCAN FDSN web service. Data transmitted via GOES Primary.'
+    #             },
+    #             'thg_magh_snkq_1min':{
+    #                 'DISPLAY_TYPE':'time_series>y=thg_magh_snkq_1min(0)',
+    #             },
+    #             'thg_magd_snkq_1min':{
+    #                 'DISPLAY_TYPE':'time_series>y=thg_magd_snkq_1min(0)',
+    #             },
+    #             'thg_magz_snkq_1min':{
+    #                 'DISPLAY_TYPE':'time_series>y=thg_magz_snkq_1min(0)',
+    #             }
+    #         }
+    #     })
+    # print("Loading new LRV structure:")
+    # lrv_struct = cdf_get_struct(cdf_path=Path(path_lrv_new))
+    # print("Loading new SNKQ structure:")
+    # snkq_struct = cdf_get_struct(cdf_path=Path(path_snkq_new))
     print("Main method done!")

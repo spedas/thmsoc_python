@@ -126,7 +126,8 @@ def count_requests(
             tail = COMBINED_TAIL.match(fields[9])
             if tail:
                 agent = tail["agent"] if tail["agent"] != "-" else None
-                referer = tail["referer"] if tail["referer"] != "-" else None
+                # Preserve Apache's missing-Referer marker for regex filters.
+                referer = tail["referer"]
             if not (user_agent_filters.matches(agent) and referer_filters.matches(referer)):
                 continue
         counts.matches += 1

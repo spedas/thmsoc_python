@@ -27,9 +27,12 @@ class WebTrafficReportTests(unittest.TestCase):
             for i, (stamp, url, status) in enumerate(entries, start=1)
         ), encoding="utf-8")
 
-    def run_report(self, *args, save_sections=True, expected=0):
+    def run_report(self, *args, save_sections=True, expected=0, explicit_log=True):
         now = datetime(2026, 11, 10, 0, 1, 37, tzinfo=timezone.utc).timestamp()
-        argv = ["web_traffic_report", "--log", str(self.log), *args]
+        argv = ["web_traffic_report"]
+        if explicit_log:
+            argv += ["--log", str(self.log)]
+        argv += args
         if save_sections:
             argv += ["--save_urls", str(self.log.parent / "urls.txt"),
                      "--save_ips", str(self.log.parent / "ips.txt")]
@@ -39,6 +42,35 @@ class WebTrafficReportTests(unittest.TestCase):
         ), redirect_stdout(out):
             self.assertEqual(web_traffic_report.main(), expected)
         return out.getvalue()
+
+    def test_host_selects_expected_log_and_defaults_to_themis(self):
+        log_text = self.log.read_text(encoding="utf-8")
+        cases = (
+            ((), "/var/log/httpd/ssl_access_log"),
+            (("--host", "themis"), "/var/log/httpd/ssl_access_log"),
+            (("--host", "artemis"), "/var/log/httpd/artemis-host.ssl_access_log"),
+            (("--host", "artemisbeta"), "/var/log/httpd/artemisbeta-host.ssl_access_log"),
+            (("--host", "themisbeta"), "/var/log/httpd/themisbeta-host.ssl_access_log"),
+        )
+        for args, expected in cases:
+            with self.subTest(args=args), patch.object(
+                Path, "open", autospec=True, return_value=StringIO(log_text),
+            ) as opened:
+                report = self.run_report(*args, explicit_log=False, save_sections=False)
+                self.assertIn("\nMatches: 4\n", report)
+                opened.assert_called_once_with(
+                    Path(expected), encoding="utf-8", errors="surrogateescape", newline="",
+                )
+
+    def test_explicit_log_overrides_host_in_either_argument_order(self):
+        for host in ("themis", "artemis", "artemisbeta", "themisbeta"):
+            for args in (
+                ("--host", host, "--log", str(self.log)),
+                ("--log", str(self.log), "--host", host),
+            ):
+                with self.subTest(args=args):
+                    report = self.run_report(*args, explicit_log=False, save_sections=False)
+                    self.assertIn("\nMatches: 4\n", report)
 
     def test_default_reads_entire_file(self):
         report = self.run_report()
@@ -269,6 +301,7 @@ class WebTrafficReportTests(unittest.TestCase):
 
     def test_invalid_options_exit_with_usage_error(self):
         for args in (
+            ("--host", "unknown"),
             ("--latest", "0"),
             ("-s", "successful"),
             ("--not_url", "["),

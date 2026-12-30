@@ -135,6 +135,24 @@ The report also shows ``Total volume: N.N MB``, the sum of logged response
 bytes for matching requests (1 MB = 1,000,000 bytes). A missing byte count
 contributes zero.
 
+Use ``--host`` to select a site's access log:
+
+.. list-table:: Host log files
+   :header-rows: 1
+
+   * - Host
+     - Log file
+   * - ``themis`` (default)
+     - ``/var/log/httpd/ssl_access_log``
+   * - ``artemis``
+     - ``/var/log/httpd/artemis-host.ssl_access_log``
+   * - ``artemisbeta``
+     - ``/var/log/httpd/artemisbeta-host.ssl_access_log``
+   * - ``themisbeta``
+     - ``/var/log/httpd/themisbeta-host.ssl_access_log``
+
+An explicit ``--log FILE`` overrides ``--host``, regardless of argument order.
+
 Use ``--save_matches FILE`` to save original matching log lines in input order,
 without counts or headings. Use ``--save_ips FILE``, ``--save_user_agents FILE``,
 ``--save_urls FILE``, ``--save_referer FILE``, and ``--save_responses FILE`` to
@@ -173,6 +191,7 @@ inclusion filters and pass their exclusions.
 
 .. code-block:: bash
 
+   web_traffic_report --host artemis --latest 1 --response 403
    web_traffic_report --latest 10 --response '[45]??' --ip '128.32.*.*' --save_ips ips.txt
    web_traffic_report --response '4??' --not_response 404 --save_responses responses.txt
    web_traffic_report --ip 128.32

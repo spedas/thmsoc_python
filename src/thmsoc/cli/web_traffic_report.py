@@ -11,6 +11,12 @@ import time
 from thmsoc.web_traffic_report import RegexFilters, write_report
 
 DEFAULT_LOG = Path("/var/log/httpd/ssl_access_log")
+HOST_LOGS = {
+    "themis": DEFAULT_LOG,
+    "artemis": Path("/var/log/httpd/artemis-host.ssl_access_log"),
+    "artemisbeta": Path("/var/log/httpd/artemisbeta-host.ssl_access_log"),
+    "themisbeta": Path("/var/log/httpd/themisbeta-host.ssl_access_log"),
+}
 SAVE_FIELDS = ("matches", "ips", "user_agents", "urls", "referer", "responses")
 
 
@@ -51,8 +57,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="exclude requests whose HTTP status code matches a shell glob; repeatable",
     )
     parser.add_argument(
-        "--log", type=Path, default=DEFAULT_LOG, metavar="FILE",
-        help=f"Apache access log to read (default: {DEFAULT_LOG})",
+        "--host", choices=tuple(HOST_LOGS), default="themis",
+        help="select the host's Apache access log (default: themis); --log overrides this",
+    )
+    parser.add_argument(
+        "--log", type=Path, metavar="FILE",
+        help=f"Apache access log to read; overrides --host (default: {DEFAULT_LOG})",
     )
     parser.add_argument(
         "--ip", action="append", default=[], metavar="PATTERN",
@@ -108,6 +118,8 @@ def validate_output_paths(source: Path, destinations: list[Path]) -> None:
 def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
+    if args.log is None:
+        args.log = HOST_LOGS[args.host]
     has_start = args.start_time is not None
     has_end = args.end_time is not None
     time_range = None

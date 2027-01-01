@@ -1,12 +1,12 @@
 """Summarize requests from an Apache access log."""
 
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from fnmatch import fnmatchcase
 import re
-from typing import TextIO
+from typing import BinaryIO, TextIO
 
 MONTHS = {name: i for i, name in enumerate(
     "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(), start=1
@@ -60,9 +60,78 @@ def matches_ip(address: str, pattern: str) -> bool:
     return pattern in address
 
 
+def line_timestamp(line: str) -> float | None:
+    """Read just the timestamp, even if the rest of the record is malformed."""
+    fields = line.split(maxsplit=5)
+    if len(fields) < 5 or not fields[3].startswith("["):
+        return None
+    try:
+        return parse_log_time(fields[3], fields[4])
+    except (KeyError, ValueError, OverflowError):
+        return None
+
+
+def seek_log_start(source: BinaryIO, start: float) -> int:
+    """Seek to the first timestamp >= start in a sorted, binary log file.
+
+    Probe byte offsets, then advance to a complete line. Invalid timestamps
+    carry no ordering information, so scan past them within the search bounds.
+    All valid timestamps must be in nondecreasing order as UTC instants.
+    """
+    source.seek(0, 2)
+    low, high = 0, source.tell()
+    candidate = high
+    while low < high:
+        middle = (low + high) // 2
+        if middle:
+            source.seek(middle - 1)
+            if source.read(1) != b"\n":
+                source.readline()  # Discard only an incomplete probe line.
+        else:
+            source.seek(0)
+        timestamp = None
+        while source.tell() < high:
+            position = source.tell()
+            line = source.readline()
+            if not line:
+                break
+            timestamp = line_timestamp(line.decode("utf-8", errors="surrogateescape"))
+            if timestamp is not None:
+                break
+        if timestamp is None:
+            high = middle
+        elif timestamp < start:
+            low = source.tell()
+        else:
+            candidate = position
+            high = middle
+    source.seek(candidate)
+    return candidate
+
+
+def iter_time_range(source: BinaryIO, time_range: tuple[float, float]) -> Iterator[str]:
+    """Yield a sorted log's [start, end) window, preserving original bytes.
+
+    Seekable files use binary search; streams are read sequentially. Lines
+    without a valid timestamp cannot be assigned to a window and are skipped.
+    """
+    start, end = time_range
+    if source.seekable():
+        seek_log_start(source, start)
+    for raw_line in source:
+        line = raw_line.decode("utf-8", errors="surrogateescape")
+        timestamp = line_timestamp(line)
+        if timestamp is None:
+            continue
+        if timestamp >= end:
+            break
+        if timestamp >= start:
+            yield line
+
+
 @dataclass
 class TrafficCounts:
-    """Totals for every input line and counts for requested output types."""
+    """Totals for input lines in the selected window and requested fields."""
 
     requests: int = 0
     matches: int = 0
@@ -90,9 +159,18 @@ def count_requests(
     collect_urls: bool = False,
     collect_responses: bool = False,
 ) -> TrafficCounts:
-    """Count all input lines; stream matches and aggregate requested fields."""
+    """Count lines in the time window; stream matches and aggregate fields.
+
+    Without a time range, count every input line, including malformed lines.
+    With a range, count only lines with a valid timestamp inside the window,
+    before applying any other filters. Generic input need not be sorted.
+    """
     counts = TrafficCounts()
     for line in lines:
+        if time_range is not None:
+            timestamp = line_timestamp(line)
+            if timestamp is None or not time_range[0] <= timestamp < time_range[1]:
+                continue
         counts.requests += 1
         fields = line.split(maxsplit=9)
         if len(fields) < 10 or not fields[3].startswith("["):
@@ -107,13 +185,6 @@ def count_requests(
         address = fields[0]
         if not all(matches_ip(address, pattern) for pattern in ip_filters):
             continue
-        if time_range is not None:
-            try:
-                timestamp = parse_log_time(fields[3], fields[4])
-            except (KeyError, ValueError, OverflowError):
-                continue
-            if not time_range[0] <= timestamp < time_range[1]:
-                continue
         url = fields[6]
         if not url_filters.matches(url):
             continue

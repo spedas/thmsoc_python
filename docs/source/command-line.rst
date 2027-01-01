@@ -131,6 +131,9 @@ web_traffic_report
 Summarize an entire Apache access log by default. Every report prints
 ``Requests: N``, ``Matches: N``, and ``Non-matches: N``. Requests counts every
 input line, including lines skipped because they could not be parsed.
+When a time window is selected, Requests counts only lines with a valid
+timestamp inside that window, before applying other filters. Non-matches
+counts those requests that fail the other filters or cannot be parsed.
 The report also shows ``Total volume: N.N MB``, the sum of logged response
 bytes for matching requests (1 MB = 1,000,000 bytes). A missing byte count
 contributes zero.
@@ -169,6 +172,12 @@ minute. For a fixed window, supply both ``--start_time`` and ``--end_time``.
 The start is inclusive and the end is exclusive. Use ISO 8601 timestamps
 with a UTC offset or ``Z`` for UTC; times without offsets use the machine's
 local time. The log's own offsets are used when comparing timestamps.
+Time-filtered logs must have timestamps in nondecreasing order by UTC instant.
+For seekable files, the tool binary-searches for the first record in the
+window, then reads sequentially and stops at the exclusive end time. This
+avoids reading the entire file for short windows in large, uncompressed logs.
+Non-seekable input is scanned sequentially. Lines with missing or invalid
+timestamps are excluded from time-filtered reports.
 Use ``--ip`` to match a literal substring anywhere in the source IP address,
 or quote a shell glob to match the whole address. Repeat ``--ip`` to require
 every IP pattern.

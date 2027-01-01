@@ -1,14 +1,15 @@
 """Test report filters against Apache log fixtures."""
 
 from contextlib import redirect_stderr, redirect_stdout
-from datetime import datetime, timezone
-from io import StringIO
+from datetime import datetime, timedelta, timezone
+from io import BytesIO, StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
 from thmsoc.cli import web_traffic_report
+from thmsoc.web_traffic_report import count_requests, iter_time_range, seek_log_start
 
 
 class WebTrafficReportTests(unittest.TestCase):
@@ -85,6 +86,7 @@ class WebTrafficReportTests(unittest.TestCase):
         self.assertNotIn("/older", report)
         self.assertNotIn("/end", report)
         self.assertIn("\nMatches: 2\n", report)
+        self.assertTrue(report.startswith("Requests: 2\nMatches: 2\nNon-matches: 0\n"))
 
     def test_explicit_bounds_use_offsets_and_combine_with_status(self):
         report = self.run_report(
@@ -93,6 +95,7 @@ class WebTrafficReportTests(unittest.TestCase):
             "--response", "200",
         )
         self.assertIn("Matches: 0\n", report)
+        self.assertTrue(report.startswith("Requests: 2\nMatches: 0\nNon-matches: 2\n"))
         report = self.run_report(
             "--start_time", "2026-11-09T23:59:00Z",
             "--end_time", "2026-11-10T00:01:00Z",
@@ -266,8 +269,9 @@ class WebTrafficReportTests(unittest.TestCase):
                     self.assertEqual(referers.read_text(encoding="utf-8"), "1 -\n")
 
     def test_response_filters_distinguish_403_and_404_and_compose(self):
-        with self.log.open("a", encoding="utf-8") as lines:
-            lines.write('192.0.2.5 - - [10/Nov/2026:00:00:45 +0000] "GET /blocked HTTP/1.1" 403 0\n')
+        rows = self.log.read_text(encoding="utf-8").splitlines(keepends=True)
+        rows.insert(2, '192.0.2.5 - - [10/Nov/2026:00:00:45 +0000] "GET /blocked HTTP/1.1" 403 0\n')
+        self.log.write_text("".join(rows), encoding="utf-8")
         destination = self.log.parent / "responses.txt"
         report = self.run_report(
             "--response", "4??", "--not_response", "404", "--latest", "2",
@@ -287,6 +291,36 @@ class WebTrafficReportTests(unittest.TestCase):
                 args = [arg for pattern in patterns for arg in ("--response", pattern)]
                 report = self.run_report(*args, save_sections=False)
                 self.assertIn("\nMatches: 0\n", report)
+
+    def test_time_window_preserves_raw_matches_and_skips_bad_timestamps(self):
+        rows = self.log.read_bytes().splitlines()
+        selected = rows[1] + b' "-" "Agent \xc3\xa9\xff"\r\n' + rows[2]
+        self.log.write_bytes(rows[0] + b"\ninvalid line\n" + selected)
+        destination = self.log.parent / "matches.log"
+        report = self.run_report(
+            "--latest", "2", "--save_matches", str(destination), save_sections=False,
+        )
+        self.assertEqual(report, "Requests: 2\nMatches: 2\nNon-matches: 0\nTotal volume: 0.0 MB\n")
+        self.assertEqual(destination.read_bytes(), selected)
+
+    def test_window_counts_timestamped_malformed_records_before_other_filters(self):
+        with self.log.open("rb") as source:
+            lines = list(iter_time_range(source, (
+                datetime(2026, 11, 9, 23, 59, tzinfo=timezone.utc).timestamp(),
+                datetime(2026, 11, 10, 0, 1, tzinfo=timezone.utc).timestamp(),
+            )))
+        lines += [
+            "bad line\n",
+            '192.0.2.1 - - [10/Nov/2026:00:00:30 +0000] malformed\n',
+            '192.0.2.1 - - [10/Bad/2026:00:00:30 +0000] malformed\n',
+        ]
+        window = (
+            datetime(2026, 11, 9, 23, 59, tzinfo=timezone.utc).timestamp(),
+            datetime(2026, 11, 10, 0, 1, tzinfo=timezone.utc).timestamp(),
+        )
+        # The generic counter also handles unsorted iterables without seeking.
+        counts = count_requests(reversed(lines), time_range=window, ip_filters=("no match",))
+        self.assertEqual((counts.requests, counts.matches), (3, 0))
 
     def test_output_cannot_overwrite_input_via_hard_link(self):
         original = self.log.read_bytes()
@@ -315,3 +349,82 @@ class WebTrafficReportTests(unittest.TestCase):
             ), redirect_stderr(StringIO()), self.assertRaises(SystemExit) as exc:
                 web_traffic_report.main()
             self.assertEqual(exc.exception.code, 2)
+
+
+class LogSeekingTests(unittest.TestCase):
+    base = datetime(2026, 11, 10, tzinfo=timezone.utc)
+
+    def row(self, second, suffix=b"", newline=b"\n"):
+        stamp = (self.base + timedelta(seconds=second)).strftime("%d/%b/%Y:%H:%M:%S %z")
+        return (f'192.0.2.1 - - [{stamp}] "GET /{second} HTTP/1.1" 200 1'.encode()
+                + suffix + newline)
+
+    def test_search_matches_linear_lower_bound(self):
+        # Vary line lengths and include duplicates, invalid timestamps, CRLF,
+        # invalid UTF-8, long lines, and a final line without a newline.
+        for seconds in ([], [2], [2, 2, 2], [0, 1, 1, 2, 4, 4, 9]):
+            rows = [self.row(second, b"x" * (i * 137) + b"\xff", b"\r\n")
+                    for i, second in enumerate(seconds)]
+            for bad in (b"", b"invalid\n", self.row(0).replace(b"Nov", b"Bad")):
+                chunks = [bad]
+                offsets = []
+                for row in rows:
+                    offsets.append(sum(map(len, chunks)))
+                    chunks += [row, bad]
+                data = b"".join(chunks)
+                if rows and not bad:
+                    data = data.rstrip(b"\r\n")
+                for target in range(-1, 12):
+                    with self.subTest(seconds=seconds, bad=bad, target=target):
+                        expected = next((offset for second, offset in zip(seconds, offsets)
+                                         if second >= target), len(data))
+                        source = BytesIO(data)
+                        found = seek_log_start(source, self.base.timestamp() + target)
+                        self.assertEqual(found, expected)
+                        self.assertEqual(source.tell(), expected)
+
+    def test_window_includes_all_duplicate_starts_and_excludes_all_ends(self):
+        seconds = [0, 1, 1, 1, 2, 3, 3, 4]
+        rows = [self.row(second) for second in seconds]
+        for start, end in ((1, 3), (-2, 0), (5, 6), (-1, 6), (2, 3)):
+            with self.subTest(start=start, end=end):
+                selected = list(iter_time_range(BytesIO(b"".join(rows)), (
+                    self.base.timestamp() + start, self.base.timestamp() + end,
+                )))
+                self.assertEqual(selected, [row.decode() for second, row in zip(seconds, rows)
+                                            if start <= second < end])
+
+    def test_nonseekable_stream(self):
+        class Stream(BytesIO):
+            def seekable(self):
+                return False
+
+            def seek(self, *args):
+                raise AssertionError("nonseekable stream must not be sought")
+
+        source = Stream(b"bad\n" + b"".join(self.row(i) for i in range(5)))
+        selected = list(iter_time_range(source, (self.base.timestamp() + 1,
+                                                 self.base.timestamp() + 3)))
+        self.assertEqual(selected, [self.row(i).decode() for i in (1, 2)])
+
+    def test_large_log_reads_only_small_fraction_and_stops_at_end(self):
+        class MeteredLog(BytesIO):
+            bytes_read = 0
+
+            def read(self, *args):
+                data = super().read(*args)
+                self.bytes_read += len(data)
+                return data
+
+            def readline(self, *args):
+                data = super().readline(*args)
+                self.bytes_read += len(data)
+                return data
+
+        rows = [self.row(i) for i in range(100_000)]
+        source = MeteredLog(b"".join(rows))
+        selected = list(iter_time_range(source, (self.base.timestamp() + 99_000,
+                                                 self.base.timestamp() + 99_010)))
+        self.assertEqual(selected, [row.decode() for row in rows[99_000:99_010]])
+        self.assertLess(source.bytes_read, len(source.getvalue()) // 100)
+        self.assertEqual(source.tell(), sum(map(len, rows[:99_011])))

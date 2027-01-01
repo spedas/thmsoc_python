@@ -8,7 +8,7 @@ import re
 import sys
 import time
 
-from thmsoc.web_traffic_report import RegexFilters, write_report
+from thmsoc.web_traffic_report import RegexFilters, iter_time_range, write_report
 
 DEFAULT_LOG = Path("/var/log/httpd/ssl_access_log")
 HOST_LOGS = {
@@ -46,7 +46,8 @@ def regex_pattern(value: str) -> re.Pattern[str]:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Summarize Apache access log requests (default: entire file)."
+        description=("Summarize Apache access log requests (default: entire file). "
+                     "Time-filtered logs must have timestamps sorted by UTC instant.")
     )
     parser.add_argument(
         "--response", action="append", metavar="PATTERN",
@@ -146,9 +147,13 @@ def main() -> int:
         }
         validate_output_paths(args.log, list(paths.values()))
         with ExitStack() as stack:
-            lines = stack.enter_context(args.log.open(
-                encoding="utf-8", errors="surrogateescape", newline="",
-            ))
+            if time_range is None:
+                lines = stack.enter_context(args.log.open(
+                    encoding="utf-8", errors="surrogateescape", newline="",
+                ))
+            else:
+                source = stack.enter_context(args.log.open("rb"))
+                lines = iter_time_range(source, time_range)
             destinations = {
                 name: stack.enter_context(path.open(
                     "w", encoding="utf-8", errors="surrogateescape", newline="",

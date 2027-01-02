@@ -238,3 +238,13 @@ the command prompts for its password after the first authentication attempt.
    :module: thmsoc.cli.download_bz_recovery_data
    :func: build_parser
    :prog: download_bz_recovery_data
+
+traffic_dashboard
+-----------------
+
+Collect small fixed-window samples from all four Apache logs, aggregate ASCII
+histories, render seven line plots, and optionally publish complete generations.
+Use ``traffic_dashboard run --config /absolute/path/to/preferences.toml`` from
+cron, or invoke the ``collect``, ``analyze``, ``plot``, and ``publish`` stages
+individually. See :doc:`traffic-dashboard` for configuration, metrics, output
+schemas, retry behavior, and scheduling.

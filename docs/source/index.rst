@@ -11,4 +11,5 @@ Science Operations Center processing.
    installation
    configuration
    command-line
+   traffic-dashboard
    development

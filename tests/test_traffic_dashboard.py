@@ -203,6 +203,9 @@ class DashboardTests(unittest.TestCase):
         for before, after in (
             ('169.154.154.76', '169.154.198.74'),
             ('plot_hours = 1', 'plot_hours = -1'),
+            ('plot_hours = 1', 'daily_plot_retention_days = 0'),
+            ('plot_hours = 1', 'weekly_plot_retention_weeks = true'),
+            ('plot_hours = 1', 'calendar_timezone = "Invalid/Zone"'),
             ('plot_hours = 1', 'interval_minutes = 7'),
             ('spdf_ips = ["169.154.154.76"]', 'spdf_ips = []'),
             (str(self.root / 'plots'), str(self.root / 'data' / 'public')),
@@ -249,14 +252,24 @@ class DashboardTests(unittest.TestCase):
 
         from matplotlib.figure import Figure
         original_save = Figure.savefig
+        saved = 0
 
         def save(figure, *args, **kwargs):
+            nonlocal saved
+            saved += 1
             for axis in figure.axes:
                 values = [float(value) for line in axis.lines for value in line.get_ydata()
                           if math.isfinite(value)]
                 if values:
                     self.assertGreaterEqual(axis.get_ylim()[1], max(values))
                     self.assertEqual(axis.get_ylim()[0], 0)
+                    from matplotlib.dates import date2num
+                    right = date2num(datetime.fromtimestamp(self.end + 20 + 600, timezone.utc))
+                    if saved <= 7:  # The rolling set; archives use calendar ranges.
+                        self.assertAlmostEqual(axis.get_xlim()[1], right)
+                    last_point = max(float(value) for line in axis.lines for value in line.get_xdata(orig=False)
+                                     if math.isfinite(value))
+                    self.assertGreater(axis.get_xlim()[1], last_point)
             return original_save(figure, *args, **kwargs)
 
         with patch.object(Axes, "plot", new=capture), patch.object(Figure, "savefig", new=save):
@@ -269,6 +282,8 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(len(list(plots.glob("top403-*.tsv"))), 12)
         status = json.loads((plots / "status.json").read_text())
         self.assertEqual(status["latest_data_end_utc"], self.window.labels[1])
+        self.assertEqual(status["data_window_end_utc"], self.window.labels[1])
+        self.assertEqual(status["plot_end_utc"], dashboard.utc_text(self.end + 20 + 600))
         published = publish(self.config)
         self.assertEqual((published / "themis.png").read_bytes(), (plots / "themis.png").read_bytes())
         self.assertEqual(published.resolve().stat().st_mode & 0o777, 0o755)

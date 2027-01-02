@@ -3,7 +3,8 @@ Traffic dashboard pipeline
 
 ``traffic_dashboard`` collects fixed, nonoverlapping 10-minute intervals on
 danaid, computes statistics from the small saved samples, and generates seven
-PNG line plots. It produces data and plot assets for a future web interface;
+PNG line plots per rolling, daily, or weekly view. It produces data and plot
+assets for a future web interface;
 it does not install cron or create an HTML page.
 
 Configuration
@@ -28,11 +29,19 @@ No network or DNS lookups are performed. Use a fresh ``data_dir`` when
 changing the sampling interval, so differently sized bins cannot be mixed.
 
 ``interval_minutes`` defaults to 10 and must divide 1440. ``plot_hours``
-defaults to 24. Raw samples are kept for ``sample_retention_days`` (default 7);
+defaults to 24 for the original rolling ``current/`` plot set, which does
+not reset at midnight. In addition, daily and weekly calendar archives are
+maintained as described below.
+All seven rolling plots share an axis ending one sampling interval beyond the
+latest traffic endpoint or load observation, leaving space to the right of the last
+point. This display padding does not change the collection interval.
+Raw samples are kept for ``sample_retention_days`` (default 7);
 completed statistics and daily ASCII histories are retained indefinitely.
-Plot and publication directories retain the current generation and two older
-generations. Paths in the preferences are resolved relative to the invoking
-process's working directory; absolute paths are recommended for cron.
+The rolling plot and publication directories retain the current generation
+and two older generations. Calendar archives retain seven daily sets and
+52 weekly sets by default, independently of that generation rotation. Paths
+in the preferences are resolved relative to the invoking process's working
+directory; absolute paths are recommended for cron.
 
 Stages
 ------
@@ -109,6 +118,60 @@ records. Source inode/size metadata is retained with each sample for diagnosis.
 Late writes to a completed interval are not added automatically on a retry.
 An empty readable log produces zero traffic; an unreadable log fails the batch.
 Records with invalid timestamps cannot be assigned to a bin and are omitted.
+
+
+Calendar archives and future web links
+-------------------------------------
+
+Every ``plot`` or ``run`` also generates seven daily plots and seven weekly
+plots. ``calendar_timezone = "local"`` uses danaid's system timezone (or its
+``TZ`` setting), including daylight-saving rules. An explicit IANA timezone
+name may be configured instead. Archive calendars use local midnight-to-midnight
+days and Monday-to-Monday weeks. On a daylight-saving clock change a calendar
+day can be 23 or 25 hours, and a week can be 167 or 169 hours.
+
+The calendar plot axes show the full day or week, with the existing padding
+beyond the endpoint. Unobserved and future intervals are gaps. Counts retain
+the original sampling interval; weekly plots do not change them to hourly
+or cumulative counts. The existing rolling ``current/`` plots still use UTC.
+All ASCII timestamps remain UTC regardless of the archive calendar.
+
+Under both ``plot_dir`` and an optional ``publish_dir``:
+
+* ``today/themis.png`` (and the six other PNGs) points to the current local day.
+* ``this-week/themis.png`` points to the current Monday-start local week.
+* ``daily/YYYY-MM-DD/`` holds each retained day's seven PNGs and status metadata.
+* ``weekly/YYYY-MM-DD/`` holds each retained week's set, keyed by its Monday date.
+* ``archives.json`` lists the retained periods newest first, their time bounds,
+  timezone, whether the calendar period has closed, and relative asset paths.
+
+These stable links and index are intended for the future landing page; no HTML
+is generated yet. Day/week sets update during their period and are finalized
+at rollover, including the final sample ending exactly at midnight. That
+midnight point belongs to the preceding period and is not counted twice.
+A new day or week can initially contain no samples; its plots say so.
+``closed`` means the calendar period has ended, not that every expected sample
+was collected. Missing observations remain visible as gaps.
+
+``daily_plot_retention_days = 7`` retains today plus the previous six calendar
+days. ``weekly_plot_retention_weeks = 52`` retains this week plus the previous
+51 weeks. Both counts are configurable positive integers. Retention uses
+calendar age: a missed run does not fabricate plots or keep stale periods
+indefinitely. Retrying a render replaces that period's set, not a new history
+entry. Historical backfills do not move the current calendar links backwards.
+
+Calendar archives contain only PNGs and status metadata; their retention is
+independent of raw log sample retention. Old plots can be viewed and published
+after the source data has been removed, and a rebuild from a reduced data set
+will not replace a more complete archived image. Keep compact statistics for
+the current week until it closes so new weekly plots can include all of its
+observations. This change does not introduce automatic deletion of the existing
+ASCII statistics; they retain the previous indefinite retention policy.
+
+Rendering and publication install complete period generations atomically and
+remove unreferenced/expired generations. Their indexes provide the retained
+history for navigation. Changing calendar timezones requires a fresh ``plot_dir``
+so existing dates cannot silently acquire different meanings.
 
 Metrics and ASCII layout
 ------------------------

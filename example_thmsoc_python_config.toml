@@ -27,7 +27,14 @@ plot_dir = "/path/to/traffic-dashboard/plots"
 ccmc_ips = ["169.154.198.74", "169.154.198.76"]
 spdf_ips = ["169.154.154.76"]
 interval_minutes = 10
+# The original rolling plot set remains available at current/.
 plot_hours = 24
+# Calendar archives follow danaid's local timezone, including DST.
+# An explicit IANA name (e.g. America/Los_Angeles) also works.
+calendar_timezone = "local"
+# Counts include the current day and current Monday-start week.
+daily_plot_retention_days = 7
+weekly_plot_retention_weeks = 52
 sample_retention_days = 7
 # This affects only top-403 tables; host plots always exclude both groups.
 top403_include_organizations = true

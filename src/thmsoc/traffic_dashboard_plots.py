@@ -52,48 +52,62 @@ def prune_generations(root: Path, keep: int = 3) -> None:
         shutil.rmtree(directory)
 
 
-def render(config: DashboardConfig, window: Window) -> Path:
+def render_generation(config: DashboardConfig, window: Window, *, start: float | None = None,
+                      end: float | None = None, destination_root: Path | None = None,
+                      period: dict | None = None, tz=timezone.utc) -> Path:
     """Produce seven PNG line plots and latest top-403 tables; no HTML yet."""
     # Explicit Agg canvas works headlessly in cron without changing global backend.
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.dates import AutoDateLocator, ConciseDateFormatter
     from matplotlib.figure import Figure
 
-    earliest = window.end - config.plot_hours * 3600
+    earliest = window.end - config.plot_hours * 3600 if start is None else start
+    display_end = window.end if end is None else end
+    data_end = min(window.end, display_end)
     # A previous process may have stopped between committing window statistics
     # and updating the daily ASCII views. Repair those views before plotting.
     day = datetime.fromtimestamp(earliest, timezone.utc).date()
-    last_day = datetime.fromtimestamp(window.end, timezone.utc).date()
+    last_day = datetime.fromtimestamp(data_end, timezone.utc).date()
     while day <= last_day:
         rebuild_day(config, day.isoformat())
         day += timedelta(days=1)
-    rows = {name: history_rows(config, name, earliest, window.end)
-            for name in ("hosts", "organizations", "load", "top403", "quality")}
-    if not rows["hosts"]:
+    names = ("hosts", "organizations", "load", "quality") + (() if period else ("top403",))
+    rows = {name: history_rows(config, name, earliest, data_end) for name in names}
+    if period:
+        # A point at midnight is the end of the preceding interval/day.
+        rows = {name: [row for row in values if parse_utc(row["end_utc"]) > earliest]
+                for name, values in rows.items()}
+    if not rows["hosts"] and not period:
         raise ValueError("no dashboard history in the requested plot window; run collection and analysis first")
-    latest = max(row["end_utc"] for row in rows["hosts"])
-    parent = config.plot_dir / "generations"
+    latest = max((row["end_utc"] for row in rows["hosts"]), default=None)
+    output_root = config.plot_dir if destination_root is None else destination_root
+    parent = output_root / "generations"
     parent.mkdir(parents=True, exist_ok=True)
     temporary = Path(tempfile.mkdtemp(prefix=".render-", dir=parent))
     generation = parent / f"{window.key}-{uuid4().hex[:8]}"
     seconds = config.interval_minutes * 60
-    first = math.ceil(earliest / seconds) * seconds
-    bins = list(range(first, window.end + 1, seconds))
-    dates = [datetime.fromtimestamp(value, timezone.utc) for value in bins]
+    # Keep all seven axes aligned, with one sampling interval of room beyond
+    # both the traffic endpoint and the actual load observation time.
+    plot_end = max([display_end, *(parse_utc(row["sampled_at_utc"]) for row in rows["load"])]) + seconds
+    first = (math.floor(earliest / seconds) + 1) * seconds if period else math.ceil(earliest / seconds) * seconds
+    bins = list(range(first, int(display_end) + 1, seconds))
+    dates = [datetime.fromtimestamp(value, tz) for value in bins]
 
     def figure(title, ylabel="Requests per interval"):
         fig = Figure(figsize=(11, 3.8), dpi=130, layout="constrained")
         FigureCanvasAgg(fig)
         axis = fig.subplots()
+        if period:
+            title += f" — {period['label']}"
         axis.set_title(title, loc="left", fontweight="bold")
         axis.set_ylabel(ylabel)
-        axis.set_xlabel("UTC (traffic points mark the exclusive window end)")
+        axis.set_xlabel(f"{period['timezone'] if period else 'UTC'} (traffic points mark the exclusive window end)")
         axis.grid(alpha=0.22)
-        locator = AutoDateLocator(minticks=4, maxticks=9, tz=timezone.utc)
+        locator = AutoDateLocator(minticks=4, maxticks=9, tz=tz)
         axis.xaxis.set_major_locator(locator)
-        axis.xaxis.set_major_formatter(ConciseDateFormatter(locator, tz=timezone.utc))
-        axis.set_xlim(datetime.fromtimestamp(earliest, timezone.utc),
-                      datetime.fromtimestamp(window.end, timezone.utc))
+        axis.xaxis.set_major_formatter(ConciseDateFormatter(locator, tz=tz))
+        axis.set_xlim(datetime.fromtimestamp(earliest, tz),
+                      datetime.fromtimestamp(plot_end, tz))
         return fig, axis
 
     def response_plot(name, title, table, field, value, statuses):
@@ -106,6 +120,8 @@ def render(config: DashboardConfig, window: Window) -> Path:
                       marker=".", markersize=3)
         axis.legend(ncols=len(statuses), loc="upper left")
         axis.set_ylim(bottom=0)
+        if not latest:
+            axis.text(0.5, 0.5, "No samples yet", transform=axis.transAxes, ha="center")
         fig.savefig(temporary / name)
         fig.clear()
 
@@ -117,20 +133,18 @@ def render(config: DashboardConfig, window: Window) -> Path:
             response_plot(f"{host}.png", f"{host} excluding CCMC and SPDF", "hosts",
                           "host", host, ("200", "403", "404", "other"))
         fig, axis = figure("danaid load average", "Load average")
-        axis.set_xlabel("UTC (actual load sampling time)")
+        axis.set_xlabel(f"{period['timezone'] if period else 'UTC'} (actual load sampling time)")
         load_rows = sorted(rows["load"], key=lambda row: row["sampled_at_utc"])
         if load_rows:
             # Use window bins for gaps, but keep real observation times: a retry
             # or historical extraction must never manufacture historical load.
             by_end = {parse_utc(row["end_utc"]): row for row in load_rows}
             observed = [parse_utc(by_end[point]["sampled_at_utc"]) if point in by_end else point for point in bins]
-            xvalues = [datetime.fromtimestamp(point, timezone.utc) for point in observed]
+            xvalues = [datetime.fromtimestamp(point, tz) for point in observed]
             for label, key, color in (("1 minute", "load1", "#1b6ca8"), ("5 minutes", "load5", "#e08214"),
                                       ("15 minutes", "load15", "#7b3294")):
                 axis.plot(xvalues, [float(by_end[point][key]) if point in by_end else math.nan for point in bins],
                           label=label, color=color, linewidth=1.8, marker=".", markersize=3)
-            axis.set_xlim(datetime.fromtimestamp(earliest, timezone.utc),
-                          datetime.fromtimestamp(max(window.end, max(observed)), timezone.utc))
             axis.legend(ncols=3, loc="upper left")
         else:
             axis.text(0.5, 0.5, "Load average unavailable", transform=axis.transAxes, ha="center")
@@ -138,7 +152,7 @@ def render(config: DashboardConfig, window: Window) -> Path:
         fig.savefig(temporary / "load.png")
         fig.clear()
         # Header-only tables explicitly represent no 403s in the latest bin.
-        for host in HOSTS:
+        for host in (() if period else HOSTS):
             for field in ("ips", "urls", "user_agents"):
                 selected = [tuple(row[column] for column in (
                     "start_utc", "end_utc", "host", "field", "rank", "count", "value"))
@@ -147,21 +161,34 @@ def render(config: DashboardConfig, window: Window) -> Path:
                 write_table(temporary / f"top403-{host}-{field}.tsv", "top403", selected)
         write_json(temporary / "status.json", {
             "schema_version": 1, "generated_at_utc": utc_text(time.time()),
-            "plot_start_utc": utc_text(earliest), "plot_end_utc": utc_text(window.end),
+            "plot_start_utc": utc_text(earliest), "plot_end_utc": utc_text(plot_end),
+            "data_window_end_utc": utc_text(data_end),
             "latest_data_end_utc": latest, "interval_minutes": config.interval_minutes,
+            "sample_bins": len({row["end_utc"] for row in rows["hosts"]}),
             "top403_include_organizations": config.top403_include_organizations,
             "organizations": config.signature,
             "latest_quality": [row for row in rows["quality"] if row["end_utc"] == latest],
             "plots": [f"{name}.png" for name in (*GROUPS, *HOSTS, "load")],
+            **({"period": period} if period else {}),
         })
         temporary.chmod(0o755)
         temporary.rename(generation)
-        switch_current(config.plot_dir, generation)
-        prune_generations(config.plot_dir)
-        return config.plot_dir / "current"
+        if period:
+            return generation
+        switch_current(output_root, generation)
+        prune_generations(output_root)
+        return output_root / "current"
     finally:
         if temporary.exists():
             shutil.rmtree(temporary)
+
+
+def render(config: DashboardConfig, window: Window) -> Path:
+    from .traffic_dashboard_archives import render_archives
+
+    result = render_generation(config, window)
+    render_archives(config, window)
+    return result
 
 
 def publish(config: DashboardConfig) -> Path:
@@ -183,6 +210,8 @@ def publish(config: DashboardConfig) -> Path:
         finally:
             if temporary.exists():
                 shutil.rmtree(temporary)
+    from .traffic_dashboard_archives import publish_archives
+    publish_archives(config)
     switch_current(config.publish_dir, destination)
     prune_generations(config.publish_dir)
     return config.publish_dir / "current"

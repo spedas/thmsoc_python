@@ -66,6 +66,9 @@ class DashboardConfig:
     plot_hours: float = 24
     sample_retention_days: int = 7
     top403_include_organizations: bool = True
+    calendar_timezone: str = "local"
+    daily_plot_retention_days: int = 7
+    weekly_plot_retention_weeks: int = 52
 
     @classmethod
     def read(cls, path: str | Path | None = None) -> DashboardConfig:
@@ -82,6 +85,20 @@ class DashboardConfig:
             raise ValueError("sample_retention_days must be a positive integer")
         if isinstance(hours, bool) or not isinstance(hours, (int, float)) or not math.isfinite(hours) or hours <= 0:
             raise ValueError("plot_hours must be a positive finite number")
+        calendar = values.get("calendar_timezone", "local")
+        if not isinstance(calendar, str) or not calendar:
+            raise ValueError("calendar_timezone must be 'local' or an IANA timezone name")
+        if calendar != "local":
+            from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+            try:
+                ZoneInfo(calendar)
+            except (ValueError, ZoneInfoNotFoundError) as exc:
+                raise ValueError(f"unknown calendar_timezone: {calendar}") from exc
+        daily = values.get("daily_plot_retention_days", 7)
+        weekly = values.get("weekly_plot_retention_weeks", 52)
+        for label, count in (("daily_plot_retention_days", daily), ("weekly_plot_retention_weeks", weekly)):
+            if type(count) is not int or count < 1:
+                raise ValueError(f"{label} must be a positive integer")
         include = values.get("top403_include_organizations", True)
         if type(include) is not bool:
             raise ValueError("top403_include_organizations must be a boolean")
@@ -110,7 +127,8 @@ class DashboardConfig:
                     raise ValueError("data_dir, plot_dir and publish_dir must be separate, non-nested directories")
         if any(root == log or root in log.parents for root in roots for log in logs.values()):
             raise ValueError("dashboard output directories must not contain input logs")
-        return cls(data, plots, publish, logs, networks, interval, float(hours), retention, include)
+        return cls(data, plots, publish, logs, networks, interval, float(hours), retention, include,
+                   calendar, daily, weekly)
 
     def window(self, end: float | None = None, *, now: float | None = None) -> Window:
         seconds = self.interval_minutes * 60

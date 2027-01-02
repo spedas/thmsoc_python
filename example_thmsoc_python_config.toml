@@ -16,3 +16,24 @@ THEMIS_DATA_DIR = "/disks/themisdata"
 IDL_DLM_PATH = "/home/thmsoc/idl_dlm:<IDL_DEFAULT>"
 IDL_DEVICE = "Z"
 IDL_UPDATE_CHECK = "0"
+
+# Traffic dashboard: customize these directories on danaid before running.
+# Keep raw samples/data outside the web server's document root.
+[traffic_dashboard]
+data_dir = "/path/to/traffic-dashboard/data"
+plot_dir = "/path/to/traffic-dashboard/plots"
+# Optional: copy completed plots and top-403 tables here for web serving.
+# publish_dir = "/path/to/web-document-root/traffic-dashboard"
+ccmc_ips = ["169.154.198.74", "169.154.198.76"]
+spdf_ips = ["169.154.154.76"]
+interval_minutes = 10
+plot_hours = 24
+sample_retention_days = 7
+# This affects only top-403 tables; host plots always exclude both groups.
+top403_include_organizations = true
+
+[traffic_dashboard.logs]
+themis = "/var/log/httpd/ssl_access_log"
+themisbeta = "/var/log/httpd/themisbeta-host.ssl_access_log"
+artemis = "/var/log/httpd/artemis-host.ssl_access_log"
+artemisbeta = "/var/log/httpd/artemisbeta-host.ssl_access_log"

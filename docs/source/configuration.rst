@@ -56,3 +56,11 @@ For asynchronous work, use ``wait=False`` and retain the returned job::
 ``append=True`` appends to path-based logs instead of replacing them. Per-job
 ``executable``, ``startup``, and ``environment`` arguments override configured
 values.
+
+Traffic dashboard
+-----------------
+
+The ``[traffic_dashboard]`` table defines data, plot, and optional web publication
+directories, CCMC/SPDF membership, sampling interval, and retention. The
+``[traffic_dashboard.logs]`` table overrides the four default host log paths.
+See :doc:`traffic-dashboard` and the example preferences for the complete setup.
